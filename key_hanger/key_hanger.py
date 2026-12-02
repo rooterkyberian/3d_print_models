@@ -7,16 +7,18 @@ Printed on its back: the back plate lies on the bed and everything else rises
 from it. The shelf floor and the hook stems are then upright walls, the shelf's
 lip stands at 60 degrees to the bed and the hook tips at 45, so nothing needs
 supports. The defaults fit a Prusa MINI (180 x 180 x 180 mm).
-Skeletonized: the plate is a frame of posts under the hooks and a rail behind
-the shelf, with windows between them, and the shelf floor has lens-shaped
-slots. Their ends are roofs as printed, so they rise at least as steeply as the
-lip, up to a small round at the tip.
+Organic skeleton: the plate and the shelf floor are pierced by rounded
+Voronoi cells, small near the edges and large in open areas, mirrored about the
+middle. Hooks and screws sit on solid nodes the cells flow around. The floor's
+cells end in a point at the lip angle towards the lip, as that end is a roof
+as printed. The shelf's ends sweep up the plate in a curve.
 Axes in the model: X along the wall, Y out of the wall, Z up. The back of the
 plate is at Y=0, its bottom edge at Z=0. The exported STL and STEP are turned
 onto the back, ready to print: the model's Y is up.
 """
 
 import argparse
+import itertools
 import math
 import shutil
 import subprocess
@@ -25,6 +27,14 @@ from dataclasses import dataclass, field, fields
 from pathlib import Path
 
 import cadquery as cq
+import numpy as np
+from OCP.Standard import Standard_Failure
+from OCP.StdFail import StdFail_NotDone
+from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE
+from OCP.TopExp import TopExp
+from OCP.TopTools import TopTools_IndexedDataMapOfShapeListOfShape
+
+OCC_FAILURES = (StdFail_NotDone, Standard_Failure)
 
 BED = 180.0  # Prusa MINI build volume, each way
 
@@ -64,22 +74,41 @@ class Hanger:
     )
     head: float = p(8.4, "countersink diameter at the front face")
     screw_drop: float = p(7.0, "screw hole centres below the top edge")
-    frame: float = p(4.0, "width of the plate's outer frame; 0: a solid plate")
+    frame: float = p(4.0, "plate kept along its outline; 0: a solid plate")
     rim: float = p(
         2.0,
-        "plate kept around the hooks and the screw heads, and above and below"
-        " the shelf's roots",
+        "plate kept around the hooks and the screw heads, and beside the shelf's roots",
     )
-    r_window: float = p(4.0, "corner radius of the plate's windows")
-    slot: float = p(
-        8.0, "width of the lens-shaped slots in the shelf floor; 0: no slots"
+    web: float = p(3.0, "narrowest web between the holes")
+    cell: float = p(12.0, "largest hole spacing in the plate; 0: no holes")
+    floor_cell: float = p(10.0, "largest hole spacing in the shelf floor; 0: no holes")
+    floor_hole: float = p(
+        12.0,
+        "largest circle that fits in a hole in the shelf floor: what is wider"
+        " stays on the shelf",
     )
-    slat: float = p(6.0, "width of the floor between the slots, at the narrowest")
-    r_slot: float = p(1.5, "radius of the slots' tips")
-    r_corner: float = p(4.0, "radius of the plate's top corners")
+    roundness: float = p(0.75, "how round the holes are, 0 to 1: 1 rounds them fully")
+    seed: int = p(3, "random seed of the hole layout; change it for another")
+    relax: int = p(
+        2, "rounds of Lloyd relaxation: 0 keeps the holes random, more evens them"
+    )
+    hole_roof: float = p(
+        45.0,
+        "angle to the bed of the floor holes' pointed far ends, their roofs as printed",
+    )
+    r_tip: float = p(
+        1.0, "radius of the floor holes' points, towards the lip: their roofs"
+    )
+    gusset: float = p(18.0, "how far the shelf's ends sweep up the plate")
+    arch: float = p(12.0, "how far the plate's bottom arches up between the hooks")
+    dip: float = p(8.0, "how far the plate's top dips in the middle")
+    r_corner: float = p(8.0, "radius of the plate's corners")
     r_root: float = p(6.0, "radius under the shelf, where it meets the plate")
     r_inner: float = p(3.0, "radius of the inside corners of the shelf")
-    chamfer: float = p(0.5, "chamfer on the sharp edges")
+    soft: float = p(1.0, "radius of the rounded edges; 0: chamfer them all")
+    chamfer: float = p(
+        0.5, "chamfer on the bed's edges, against elephant's foot, and the hooks'"
+    )
 
     @property
     def crook(self):
@@ -188,44 +217,52 @@ def on_line(point, direction, z):
 
 
 def section(h):
-    """Side profile of the plate and the shelf, between the shelf's ends."""
+    """Side profile of the shelf, between its ends, with the strip of plate
+    behind its root: the plate itself is plate_solid."""
     t, half = h.plate, h.wall / 2
     d, n = h.lip_dir(), h.lip_out()
     foot = (t + h.depth, h.floor)  # where the lip's inner face meets the floor
     outer = (foot[0] + h.wall * n[0], foot[1] + h.wall * n[1])
     knee = on_line(outer, d, h.underside)
     inner_end, outer_end = h.lip_ends()
+    z0, z1 = h.underside - h.r_root - 1, h.floor + h.r_inner + 1
     return [
-        ((0, 0), 0),
-        ((t, 0), 0),
+        ((0, z0), 0),
+        ((t, z0), 0),
         ((t, h.underside), h.r_root),
         (knee, h.r_inner),
         (outer_end, half),
         (inner_end, half),
         (foot, h.r_inner),
         ((t, h.floor), h.r_inner),
-        ((t, h.height), 0),
-        ((0, h.height), 0),
+        ((t, z1), 0),
+        ((0, z1), 0),
     ]
 
 
-def end_wall(h):
-    """Side profile of a shelf end: the space between the plate, the floor and
-    the lip, reaching into each to overlap them. It follows the lip's middle up
-    to its end and stays inside the lip's rounded end."""
+def end_wall(h, x0):
+    """A shelf end, x0 to x0 + wall: the space between the plate, the floor and
+    the lip, reaching into each to overlap them, under a concave curve that
+    sweeps from gusset up the plate down to the lip's end. As printed, the curve
+    only ever recedes, so it needs no support."""
     t = h.plate
     d, n = h.lip_dir(), h.lip_out()
     foot = (t + h.depth, h.floor)
     mid = (foot[0] + h.wall / 2 * n[0], foot[1] + h.wall / 2 * n[1])
     inner_end, _ = h.lip_ends()
-    top = inner_end[1] + h.wall / 2 * n[1]
+    end = on_line(mid, d, inner_end[1] + h.wall / 2 * n[1])
     low = h.floor - h.shelf / 2
-    return [
-        ((t - 1, low), 0),
-        (on_line(mid, d, low), 0),
-        (on_line(mid, d, top), 0),
-        ((t - 1, top), 0),
-    ]
+    top = (t - 1, max(h.floor + h.gusset, end[1] + 1))
+    bend = (t + 0.25 * (end[0] - t), end[1])
+
+    def v(q):
+        return cq.Vector(x0, *q)
+
+    pts = [top, (t - 1, low), on_line(mid, d, low), end]
+    edges = [cq.Edge.makeLine(v(a), v(b)) for a, b in itertools.pairwise(pts)]
+    edges.append(cq.Edge.makeBezier([v(end), v(bend), v(top)]))
+    face = cq.Face.makeFromWires(cq.Wire.assembleEdges(edges))
+    return cq.Solid.extrudeLinear(face, cq.Vector(h.wall, 0, 0))
 
 
 def hook_outline(h):
@@ -263,11 +300,9 @@ def hook_xs(h):
 def screw_holes(h):
     """Countersunk from the front, in the plate above the shelf, on the posts
     of the outermost hooks."""
-    z = h.height - h.screw_drop
     sink = (h.head - h.screw) / 2
     out = []
-    xs = hook_xs(h)
-    for x in (xs[0], xs[-1]):
+    for x, z in screw_xz(h):
         out.append(
             cq.Solid.makeCylinder(
                 h.screw / 2, h.plate + 2, cq.Vector(x, -1, z), cq.Vector(0, 1, 0)
@@ -290,124 +325,599 @@ def screw_holes(h):
     return out
 
 
-def window(x0, x1, z0, z1, r):
-    """Rounded rectangle through the plate, or None when too small to bother."""
-    w, t = x1 - x0, z1 - z0
-    if min(w, t) < 8:
-        return None
-    r = min(r, w / 2 - 0.5, t / 2 - 0.5)
-    pts = [(x0, z0), (x1, z0), (x1, z1), (x0, z1)]
-    face = cq.Face.makeFromWires(
-        rounded([(q, r) for q in pts], lambda q: cq.Vector(q[0], -1, q[1]))
-    )
-    return cq.Solid.extrudeLinear(face, cq.Vector(0, 50, 0))
+# Organic holes. Each hole is a cell of a power diagram (a Voronoi diagram in
+# which solid nodes push the cell walls away by their radius), kept as the
+# half-planes n . q <= c that bound it, so shrinking it by t is c - t. Cells
+# are shrunk by half the web, then rounded: shrunk by r and grown back by r,
+# which leaves thin webs between cells and thick ones where they meet.
 
 
-def windows(h):
-    """The plate's windows: between the posts under the hooks, below the
-    shelf's root and above it, inside the frame. The posts are wide enough
-    for the hooks and the screw heads, with rim to spare."""
-    post = max(h.hook_width, h.head if h.screw else 0) + 2 * h.rim
-    edges = [h.frame]
-    for x in hook_xs(h):
-        edges += [x - post / 2, x + post / 2]
-    edges.append(h.width - h.frame)
-    bands = [
-        (h.frame, h.underside - h.r_root - h.rim),
-        (h.floor + h.r_inner + h.rim, h.height - h.frame),
-    ]
+def clip(poly, n, c):
+    """Part of the convex polygon poly where n . q <= c."""
     out = []
-    for x0, x1 in zip(edges[::2], edges[1::2]):
-        for z0, z1 in bands:
-            w = window(x0, x1, z0, z1, h.r_window)
-            if w:
-                out.append(w)
+    for i, a in enumerate(poly):
+        b = poly[(i + 1) % len(poly)]
+        da = n[0] * a[0] + n[1] * a[1] - c
+        db = n[0] * b[0] + n[1] * b[1] - c
+        if da <= 0:
+            out.append(a)
+        if da * db < 0:
+            k = da / (da - db)
+            out.append((a[0] + k * (b[0] - a[0]), a[1] + k * (b[1] - a[1])))
     return out
 
 
-def lens(x, lo, hi, width, r):
-    """Outline of a lens from lo to hi along Y, centred on x: two circular
-    arcs bulging width/2 to either side, their tips rounded by r. Returns the
-    outline as (start, mid, end) arcs, and the side arcs' slope where they
-    meet the tip rounds, in degrees from the X axis."""
-    a, half, y = width / 2, (hi - lo) / 2, (lo + hi) / 2
-    if not 0 < r < a:
-        raise ValueError("the slots' tip radius must be under half their width")
-    # Side arc radius for tips that, once rounded, end exactly at lo and hi.
-    big = ((half - r) ** 2 + a * a - r * r) / (2 * (a - r))
-    d = big - a  # each side arc's centre lies d off the axis, opposite it
-    f = half - r  # the tip rounds' centres lie f off the middle
-
-    def touch(side, tip):
-        """Where the side arc (+1 right, -1 left) meets the tip round
-        (+1 top, -1 bottom)."""
-        c = (x - side * d, y)
-        k = big / (big - r)
-        return (c[0] + (x - c[0]) * k, c[1] + tip * f * k)
-
-    arcs = [
-        (touch(1, -1), (x + a, y), touch(1, 1)),
-        (touch(1, 1), (x, hi), touch(-1, 1)),
-        (touch(-1, 1), (x - a, y), touch(-1, -1)),
-        (touch(-1, -1), (x, lo), touch(1, -1)),
-    ]
-    return arcs, math.degrees(math.atan2(d, f))
+def area(poly):
+    return sum(a[0] * b[1] - b[0] * a[1] for a, b in zip(poly, poly[1:] + poly[:1])) / 2
 
 
-def slots(h):
-    """Lens-shaped slots through the shelf floor, front to back, clear of the
-    rounds at its root and at the lip. As printed, the far end of each is a
-    roof: its arcs must be at least as steep as the lip, which leaves only the
-    small tip round to bridge."""
-    lo = h.plate + h.r_root + h.rim
-    hi = h.plate + h.depth - h.r_inner - h.rim
-    span = h.width - 2 * (h.wall + h.rim)
-    pitch = h.slot + h.slat
-    n = int((span + h.slat) // pitch)
-    x0 = (h.width - (n * pitch - h.slat)) / 2 + h.slot / 2
-    z = h.underside - 1
-    out = []
-    for i in range(n):
-        arcs, slope = lens(x0 + i * pitch, lo, hi, h.slot, h.r_slot)
-        if slope < h.lip_angle:
-            raise ValueError(
-                f"the slots' ends rise at {slope:.0f} deg, less than the lip:"
-                " make them narrower or the shelf deeper"
+def region(planes, shrink=0.0):
+    """The convex polygon bounded by planes, each moved in by shrink; [] when
+    nothing is left."""
+    poly = [(-1e4, -1e4), (1e4, -1e4), (1e4, 1e4), (-1e4, 1e4)]
+    for n, c in planes:
+        poly = clip(poly, n, c - shrink)
+        if len(poly) < 3:
+            return []
+    return poly if area(poly) > 1e-6 else []
+
+
+def inradius(planes):
+    lo, hi = 0.0, 100.0
+    if not region(planes):
+        return 0.0
+    for _ in range(40):
+        if region(planes, (lo + hi) / 2):
+            lo = (lo + hi) / 2
+        else:
+            hi = (lo + hi) / 2
+    return lo
+
+
+def inside_polygon(q, poly):
+    """Whether q lies inside the closed polygon poly (an (n, 2) array)."""
+    x, y = poly[:, 0], poly[:, 1]
+    x2, y2 = np.roll(x, -1), np.roll(y, -1)
+    crosses = (y > q[1]) != (y2 > q[1])
+    with np.errstate(divide="ignore", invalid="ignore"):
+        at = x + (q[1] - y) * (x2 - x) / (y2 - y)
+    return bool(np.count_nonzero(crosses & (q[0] < at)) % 2)
+
+
+@dataclass
+class Zone:
+    """Where holes may go: inside the box (x0, x1, y0, y1) and the polygon
+    `inside` (an (n, 2) array, or None), clear of solid nodes: circles
+    (x, y, radius), an (m, 3) array. A chain of nodes along an outline keeps
+    the holes a node's radius inside it."""
+
+    box: tuple
+    nodes: np.ndarray
+    inside: np.ndarray = None
+
+    def contains(self, q):
+        x0, x1, y0, y1 = self.box
+        if not (x0 < q[0] < x1 and y0 < q[1] < y1):
+            return False
+        return self.inside is None or inside_polygon(q, self.inside)
+
+    def clearance(self, q):
+        x0, x1, y0, y1 = self.box
+        c = min(q[0] - x0, x1 - q[0], q[1] - y0, y1 - q[1])
+        if len(self.nodes):
+            n = self.nodes
+            c = min(
+                c, float(np.min(np.hypot(n[:, 0] - q[0], n[:, 1] - q[1]) - n[:, 2]))
             )
-        wire = cq.Wire.assembleEdges(
-            [
-                cq.Edge.makeThreePointArc(*(cq.Vector(*q, z) for q in arc))
-                for arc in arcs
-            ]
-        )
-        face = cq.Face.makeFromWires(wire)
-        out.append(cq.Solid.extrudeLinear(face, cq.Vector(0, 0, h.shelf + 2)))
+        return c
+
+
+def mirrored(left, axis):
+    """The seeds left of the axis and on it, with their mirror images."""
+    return left + [(2 * axis - q[0], q[1]) for q in left if q[0] < axis]
+
+
+def seeds(zone, spacing, axis, rng, small=0.55, stretch=1.0):
+    """Hole centres left of x = axis and on it, to be mirrored: a Poisson
+    disk sampling whose spacing grows from small x spacing at the zone's edges
+    to spacing a cell away from them, stretch times longer along y. Random
+    darts first, then a sweep over a fine grid fills the gaps they left. Seeds
+    close to the axis go on it."""
+    x0, _, y0, y1 = zone.box
+
+    def gap(q):
+        k = min(1.0, max(0.0, zone.clearance(q) / spacing))
+        return spacing * (small + (1 - small) * k)
+
+    pts, gaps = [], []
+
+    def try_add(q):
+        if not zone.contains(q):
+            return
+        g = gap(q)
+        if zone.clearance(q) < 0.4 * g:
+            return
+        if axis - q[0] < g / 2:
+            q = (axis, q[1])
+        if pts:
+            a = np.array(pts)
+            others = np.vstack([a, np.column_stack([2 * axis - a[:, 0], a[:, 1]])])
+            og = np.array(gaps + gaps)
+            d = np.hypot(others[:, 0] - q[0], (others[:, 1] - q[1]) / stretch)
+            if np.any(d < (g + og) / 2):
+                return
+        if q[0] < axis and 2 * (axis - q[0]) < g:
+            return
+        pts.append(q)
+        gaps.append(g)
+
+    for _ in range(3000):
+        try_add((rng.uniform(x0, axis), rng.uniform(y0, y1)))
+    step = spacing / 5
+    grid = [
+        (x, y)
+        for x in np.arange(x0 + step / 2, axis + step / 2, step)
+        for y in np.arange(y0 + step / 2, y1, step)
+    ]
+    for i in rng.permutation(len(grid)):
+        try_add(grid[i])
+    return pts
+
+
+def cell_planes(zone, q, others, web, stretch=1.0):
+    """Half-planes bounding the cell of seed q among the other seeds, each
+    moved in by web / 2: the box, the bisectors with the other seeds (in a
+    space squeezed along y by stretch, so cells come out stretched along y),
+    and for each solid node that reaches the cell, the tangent to its circle
+    grown by web / 2 that faces q."""
+    x0, x1, y0, y1 = zone.box
+    planes = [((-1, 0), -x0), ((1, 0), x1), ((0, -1), -y0), ((0, 1), y1)]
+    for o in others:
+        a, b = (q[0], q[1] / stretch), (o[0], o[1] / stretch)
+        dx, dy = b[0] - a[0], b[1] - a[1]
+        c = (b[0] ** 2 + b[1] ** 2 - a[0] ** 2 - a[1] ** 2) / 2
+        n = (dx, dy / stretch)
+        norm = math.hypot(*n)
+        planes.append(((n[0] / norm, n[1] / norm), c / norm - web / 2))
+    if len(zone.nodes):
+        poly = region(planes)
+        reach = max((math.dist(q, v) for v in poly), default=0.0)
+        n = zone.nodes
+        dist = np.hypot(n[:, 0] - q[0], n[:, 1] - q[1])
+        for (x, y, r), d in zip(n, dist):
+            if d - r < reach and d > 1e-9:
+                u = ((q[0] - x) / d, (q[1] - y) / d)
+                planes.append(((-u[0], -u[1]), -(u[0] * x + u[1] * y) - r - web / 2))
+    return planes
+
+
+def centroid(poly):
+    a = area(poly)
+    cx = cy = 0.0
+    for p0, p1 in zip(poly, poly[1:] + poly[:1]):
+        f = p0[0] * p1[1] - p1[0] * p0[1]
+        cx += (p0[0] + p1[0]) * f
+        cy += (p0[1] + p1[1]) * f
+    return (cx / (6 * a), cy / (6 * a))
+
+
+def relax(zone, left, axis, rounds=3, stretch=1.0):
+    """Lloyd relaxation, keeping the mirror symmetry: each seed left of the
+    axis moves to the centroid of its cell, and those on it stay on it. It
+    evens out the cells, so no spot is left without a hole."""
+    for _ in range(rounds):
+        full = mirrored(left, axis)
+        moved = []
+        for i, q in enumerate(left):
+            others = [o for j, o in enumerate(full) if j != i]
+            poly = region(cell_planes(zone, q, others, 0.0, stretch))
+            if not poly:
+                moved.append(q)
+                continue
+            c = centroid(poly)
+            if q[0] >= axis:
+                c = (axis, c[1])
+            elif c[0] > axis - 1:
+                c = (axis - 1, c[1])
+            moved.append(c)
+        left = moved
+    return mirrored(left, axis)
+
+
+def cells(
+    zone, pts, web, roundness, roof=None, smallest=4.0, largest=None, stretch=1.0
+):
+    """For each seed, its hole as (polygon, radius): the hole is the polygon
+    grown by the radius. With roof (degrees from the X axis), each hole's top
+    is cut to a point at that angle: see outline's roof. Holes are left out
+    when the largest circle that fits in them would be under smallest across;
+    with largest, bigger ones are shrunk to it, which thickens the web around
+    them instead."""
+    out = []
+    for i, q in enumerate(pts):
+        others = [o for j, o in enumerate(pts) if j != i]
+        planes = cell_planes(zone, q, others, web, stretch)
+        if roof:
+            poly = region(planes)
+            if not poly:
+                continue
+            # The point goes mid-way along a flat top, so that mirrored cells
+            # stay mirrored.
+            ty = max(v[1] for v in poly)
+            tied = [v[0] for v in poly if v[1] > ty - 1e-6]
+            tx = (min(tied) + max(tied)) / 2
+            k = math.tan(math.radians(roof))
+            norm = math.hypot(k, 1)
+            planes.append(((k / norm, 1 / norm), (ty + tx * k) / norm))
+            planes.append(((-k / norm, 1 / norm), (ty - tx * k) / norm))
+        rho = inradius(planes)
+        if 2 * rho < smallest:
+            continue
+        if largest and 2 * rho > largest:
+            extra = rho - largest / 2
+            planes = [(n, c - extra) for n, c in planes]
+            rho = largest / 2
+        r = roundness * rho
+        out.append((region(planes, r), r))
     return out
 
 
-def convex_creases(solid):
-    """Sharp convex edges of solid. Seams where a round meets a flat are
-    smooth, and concave edges would gain material, so both are left out."""
-    out = []
-    for e in solid.Edges():
-        mid = e.positionAt(0.5)
-        faces = e.ancestors(solid, "Face").Faces()
-        if len(faces) != 2:  # a seam within one face, as on a cylinder
+def simplified(poly, shortest=0.3, sharpest=3.0, keep=None):
+    """The convex CCW polygon poly without vertices that leave a side shorter
+    than shortest or turn by less than sharpest degrees: such slivers of lines
+    and arcs make OCCT fail to round the hole's edges. Dropping a vertex of a
+    convex polygon only trims a corner off it. The vertex keep stays: dropping
+    a hole's pointed top would join its two roofs into one flatter than
+    either."""
+    pts = list(poly)
+    while len(pts) > 3:
+        # Of the vertices that qualify, drop the one that turns least, so that
+        # mirrored polygons, listed the other way round, lose mirrored ones.
+        best = None
+        for i, b in enumerate(pts):
+            if b == keep:
+                continue
+            a, c = pts[i - 1], pts[(i + 1) % len(pts)]
+            ab, bc = math.dist(a, b), math.dist(b, c)
+            cross = (b[0] - a[0]) * (c[1] - b[1]) - (b[1] - a[1]) * (c[0] - b[0])
+            turn = cross / max(ab * bc, 1e-12)
+            if min(ab, bc) < shortest or turn < math.sin(math.radians(sharpest)):
+                score = (round(turn, 9), round(min(ab, bc), 9))
+                if best is None or score < best[0]:
+                    best = (score, i)
+        if best is None:
+            break
+        del pts[best[1]]
+    return pts
+
+
+def outline(poly, r, v, roof=None, tip=1.0):
+    """Wire of the convex polygon poly grown by r, points mapped by v. With
+    roof (degrees from the X axis), the round on the topmost corner becomes a
+    teardrop: its circle is capped by two lines at roof that meet r / cos(roof)
+    above the circle's centre, rounded there by tip, so that no part of the
+    outline's top is flatter than roof except that small round. When both
+    sides of that corner already slope at roof, this is the corner itself."""
+    if area(poly) < 0:
+        poly = poly[::-1]
+    apex = max(poly, key=lambda q: q[1]) if roof else None
+    pts = simplified(poly, keep=apex)
+    k = len(pts)
+    normals = []
+    for i, a in enumerate(pts):
+        b = pts[(i + 1) % k]
+        dl = math.dist(a, b)
+        normals.append(((b[1] - a[1]) / dl, (a[0] - b[0]) / dl))
+    top = pts.index(apex) if roof else None
+
+    def at(q, ang, rad):
+        return (q[0] + rad * math.cos(ang), q[1] + rad * math.sin(ang))
+
+    # Arcs (start, mid, end) and lines (start, end), in order round the hole.
+    pieces = []
+    for i, q in enumerate(pts):
+        a0 = math.atan2(normals[i - 1][1], normals[i - 1][0])
+        a1 = math.atan2(normals[i][1], normals[i][0])
+        if a1 < a0:
+            a1 += 2 * math.pi
+        if i != top:
+            pieces.append((at(q, a0, r), at(q, (a0 + a1) / 2, r), at(q, a1, r)))
             continue
-        na, nb = (f.normalAt(mid) for f in faces)
-        if na.dot(nb) > 1 - 1e-6:
+        th = math.radians(roof)
+        right, left = math.pi / 2 - th, math.pi / 2 + th
+        a0, a1 = min(a0, right), max(a1, left)
+        apex = (q[0], q[1] + r / math.cos(th))
+        rt = min(tip, 0.9 * r)
+        cut = rt * math.tan(th)  # from the apex along each line to its round
+        s0 = (apex[0] + math.cos(th) * cut, apex[1] - math.sin(th) * cut)
+        s1 = (apex[0] - math.cos(th) * cut, apex[1] - math.sin(th) * cut)
+        cy = apex[1] - rt / math.cos(th)  # the apex round's centre
+        if a0 < right - 1e-9:
+            pieces.append((at(q, a0, r), at(q, (a0 + right) / 2, r), at(q, right, r)))
+        pieces.append((at(q, right, r), s0))
+        pieces.append((s0, (apex[0], cy + rt), s1))
+        pieces.append((s1, at(q, left, r)))
+        if a1 > left + 1e-9:
+            pieces.append((at(q, left, r), at(q, (left + a1) / 2, r), at(q, a1, r)))
+
+    edges = []
+    for i, piece in enumerate(pieces):
+        if len(piece) == 3:
+            edges.append(cq.Edge.makeThreePointArc(*(v(q) for q in piece)))
+        elif math.dist(*piece) > 1e-6:
+            edges.append(cq.Edge.makeLine(v(piece[0]), v(piece[1])))
+        nxt = pieces[(i + 1) % len(pieces)][0]
+        if math.dist(piece[-1], nxt) > 1e-6:
+            edges.append(cq.Edge.makeLine(v(piece[-1]), v(nxt)))
+    return cq.Wire.assembleEdges(edges)
+
+
+def hook_node(h):
+    """Centre height and radius of the solid round node under each hook's
+    root, with rim to spare."""
+    lo, hi = h.hook_base - 4, h.crook + 3
+    return (lo + hi) / 2, math.hypot(h.hook_width / 2, (hi - lo) / 2) + h.rim
+
+
+def screw_xz(h):
+    xs = hook_xs(h)
+    return [(x, h.height - h.screw_drop) for x in (xs[0], xs[-1])]
+
+
+def along(pts, step):
+    """The open polyline pts resampled evenly every step or so along it,
+    keeping its ends."""
+    a = np.array(pts)
+    t = np.concatenate([[0.0], np.cumsum(np.hypot(*np.diff(a, axis=0).T))])
+    u = np.linspace(0.0, t[-1], max(2, int(t[-1] / step) + 1))
+    return list(zip(np.interp(u, t, a[:, 0]), np.interp(u, t, a[:, 1])))
+
+
+def plate_curves(h, step=0.8):
+    """The plate's bottom edge, left to right, and its top edge, right to
+    left, as points spaced step apart along them; straight sides join them at
+    x = 0 and x = width.
+
+    The bottom arches up by arch between the hooks, and each hook stands on a
+    round lobe that sticks out below. The top dips by dip in the middle and
+    bulges round the screws. Each edge is the zero line of a distance field,
+    the smooth union of the arch (or dip) with the lobes, blended over 6 mm:
+    so the lobes run into the arches in concave curves. r_corner rounds turn
+    both edges into the sides."""
+    xs, pitch, k = hook_xs(h), h.width / h.hooks, 6.0
+    zh, rh = hook_node(h)
+    lobe = rh + 1
+    rs = h.head / 2 + h.rim + h.frame
+    x = np.linspace(0.0, h.width, int(h.width * 50) + 1)
+
+    def smooth_min(a, b):
+        g = np.maximum(k - np.abs(a - b), 0.0) / k
+        return np.minimum(a, b) - g * g * k / 4
+
+    def edge(field, below, above):
+        """Per x, where field (negative inside the plate) crosses zero,
+        between z = below (outside) and z = above (inside)."""
+        lo, hi = np.full_like(x, below), np.full_like(x, above)
+        for _ in range(50):
+            mid = (lo + hi) / 2
+            out = field(mid) > 0
+            lo, hi = np.where(out, mid, lo), np.where(out, hi, mid)
+        return (lo + hi) / 2
+
+    def bottom_field(z):
+        f = h.arch * (1 - np.cos(2 * np.pi * (x - xs[0]) / pitch)) / 2 - z
+        for xh in xs:
+            f = smooth_min(f, np.hypot(x - xh, z - zh) - lobe)
+        return f
+
+    def top_field(z):
+        f = z - (h.height - h.dip * (1 - np.cos(2 * np.pi * x / h.width)) / 2)
+        for sx, sz in screw_xz(h) if h.screw else []:
+            f = smooth_min(f, np.hypot(x - sx, z - sz) - rs)
+        return f
+
+    bottom = edge(bottom_field, zh - lobe - k, h.floor)
+    top = edge(top_field, h.height + rs + k, h.floor)
+    c = h.r_corner
+    e = np.minimum(x, h.width - x)
+    corner = np.where(e < c, c - np.sqrt(np.maximum(0.0, c * c - (c - e) ** 2)), 0.0)
+    lower = along(list(zip(x, bottom + corner)), step)
+    upper = along(list(zip(x[::-1], (top - corner)[::-1])), step)
+    return lower, upper
+
+
+def resampled(poly, step):
+    """Points every step or so along the closed polygon poly."""
+    out = []
+    for a, b in zip(poly, poly[1:] + poly[:1]):
+        m = max(1, int(math.dist(a, b) / step))
+        out += [
+            (a[0] + (b[0] - a[0]) * i / m, a[1] + (b[1] - a[1]) * i / m)
+            for i in range(m)
+        ]
+    return out
+
+
+def plate_solid(h):
+    lower, upper = plate_curves(h)
+
+    def v(q):
+        return cq.Vector(q[0], 0, q[1])
+
+    # No end tangents: forced vertical, the splines overshoot the corners and
+    # OCCT can then neither chamfer nor round the outline. The corner rounds'
+    # dense points start them off nearly vertical anyway.
+    def spline(pts):
+        return cq.Edge.makeSpline([v(q) for q in pts])
+
+    edges = [
+        spline(lower),
+        cq.Edge.makeLine(v(lower[-1]), v(upper[0])),
+        spline(upper),
+        cq.Edge.makeLine(v(upper[-1]), v(lower[0])),
+    ]
+    face = cq.Face.makeFromWires(cq.Wire.assembleEdges(edges))
+    return cq.Solid.extrudeLinear(face, cq.Vector(0, h.plate, 0))
+
+
+def plate_zones(h):
+    """The plate's two hole zones, below the shelf's root and above it. A
+    chain of nodes of radius frame along the outline keeps the holes that far
+    inside it; the hooks' roots and the screw heads are solid nodes too."""
+    lower, upper = plate_curves(h)
+    outline_pts = np.array(resampled(lower + upper, 1.5))
+    rim = np.column_stack([outline_pts, np.full(len(outline_pts), h.frame)])
+    zh, rh = hook_node(h)
+    hooks = np.array([(x, zh, rh) for x in hook_xs(h)])
+    screws = np.array(
+        [(x, z, h.head / 2 + h.rim) for x, z in screw_xz(h)] if h.screw else []
+    ).reshape(-1, 3)
+    lo, hi = float(outline_pts[:, 1].min()), float(outline_pts[:, 1].max())
+    x0, x1 = -1.0, h.width + 1
+    below = (x0, x1, lo - 1, h.underside - h.r_root - h.rim)
+    above = (x0, x1, h.floor + h.r_inner + h.rim, hi + 1)
+    return [
+        Zone(below, np.vstack([hooks, rim]), outline_pts),
+        Zone(above, np.vstack([screws, rim]), outline_pts),
+    ]
+
+
+def floor_zone(h):
+    """The shelf floor clear of its ends and of the rounds at its root and at
+    the lip, in X and Y."""
+    return Zone(
+        (
+            h.wall + h.rim,
+            h.width - h.wall - h.rim,
+            h.plate + h.r_root + h.rim,
+            h.plate + h.depth - h.r_inner - h.rim,
+        ),
+        np.zeros((0, 3)),
+    )
+
+
+def flare(face, inward, r, c):
+    """Where a hole's cutting tool widens next to a face at position face,
+    the solid lying inward (+1 or -1) of it: (position, how far the outline is
+    grown there) for a quarter round of radius r, or with r = 0 a 45 degree
+    chamfer of c, carried on 0.5 past the face."""
+    if r:
+        out = [
+            (face + inward * r * (1 - math.sin(a)), r * (1 - math.cos(a)))
+            for a in (0.0, math.pi / 6, math.pi / 3, math.pi / 2)
+        ]
+    elif c:
+        out = [(face + inward * c, 0.0), (face, c)]
+    else:
+        out = [(face, 0.0)]
+    out.append((face - inward * 0.5, out[-1][1] + (0.5 if r or c else 0.0)))
+    return out
+
+
+def flared(base, axis, sections):
+    """The hole's cutting tool: its outline, the wire base, carried along
+    axis (a unit vector) and grown at each section (position along axis, by
+    how much): a ruled loft. Cutting with it leaves the hole's edges rounded
+    or chamfered, which OCCT does far more reliably than filleting dozens of
+    holes' edges at once."""
+    wires = []
+    for pos, grow in sorted(sections):
+        w = base if grow < 1e-9 else base.offset2D(grow, "arc")[0]
+        wires.append(w.translate(axis * pos))
+    return cq.Solid.makeLoft(wires, True)
+
+
+def organic_holes(h):
+    """Cutting tools for the holes in the plate and in the shelf floor, their
+    edges rounded by soft except on the bed, where they are chamfered."""
+    rng = np.random.default_rng(h.seed)
+    axis = h.width / 2
+    tools = []
+    if h.cell and h.frame:
+        sections = flare(0.0, 1, 0.0, h.chamfer) + flare(h.plate, -1, h.soft, h.chamfer)
+        for zone in plate_zones(h):
+            pts = relax(zone, seeds(zone, h.cell, axis, rng), axis, h.relax)
+            for poly, r in cells(zone, pts, h.web, h.roundness):
+                base = outline(poly, r, lambda q: cq.Vector(q[0], 0, q[1]))
+                tools.append(flared(base, cq.Vector(0, 1, 0), sections))
+    if h.floor_cell:
+        zone = floor_zone(h)
+        # Stretched towards the lip, the cells lose less to their pointed
+        # roofs.
+        left = seeds(zone, h.floor_cell, axis, rng, small=0.8, stretch=1.6)
+        pts = relax(zone, left, axis, h.relax, stretch=1.6)
+        sections = flare(h.underside, 1, h.soft, h.chamfer) + flare(
+            h.floor, -1, h.soft, h.chamfer
+        )
+        for poly, r in cells(
+            zone,
+            pts,
+            h.web,
+            h.roundness,
+            roof=h.hole_roof,
+            largest=h.floor_hole,
+            stretch=1.6,
+        ):
+            base = outline(
+                poly, r, lambda q: cq.Vector(q[0], q[1], 0), h.hole_roof, h.r_tip
+            )
+            tools.append(flared(base, cq.Vector(0, 0, 1), sections))
+    return tools
+
+
+def convex_creases(solid, sharpest=50.0):
+    """Sharp convex edges of solid, where the faces turn by more than
+    sharpest degrees. Seams where a round meets a flat are smooth, the shallow
+    creases between the steps of a hole's rounded edge are left alone, and
+    concave edges would gain material, so all of those are left out."""
+    flat = math.cos(math.radians(sharpest))
+    # One map of every edge's faces: asking each edge for them is slow with
+    # thousands of edges.
+    faces_of = TopTools_IndexedDataMapOfShapeListOfShape()
+    TopExp.MapShapesAndAncestors_s(solid.wrapped, TopAbs_EDGE, TopAbs_FACE, faces_of)
+    out = []
+    for i in range(1, faces_of.Extent() + 1):
+        faces = list(faces_of.FindFromIndex(i))
+        if len(faces) != 2 or faces[0].IsSame(faces[1]):
+            continue  # a seam within one face, as on a cylinder
+        e = cq.Edge(faces_of.FindKey(i))
+        mid = e.positionAt(0.5)
+        na, nb = (cq.Face(f).normalAt(mid) for f in faces)
+        if na.dot(nb) > flat:
             continue
         if not solid.isInside(mid + (na - nb) * 0.05, 1e-4):
             out.append(e)
     return out
 
 
-def chamfered(solid, c, y_min=None):
-    """solid with its convex creases chamfered by c; with y_min, only those
-    reaching in front of it."""
-    edges = convex_creases(solid)
-    if y_min is not None:
-        edges = [e for e in edges if e.BoundingBox().ymax > y_min + 1e-3]
+def on_bed(e):
+    return e.BoundingBox().ymax < 1e-2
+
+
+def softened(solid, r, c):
+    """solid with its convex creases on the bed (the plate's back) chamfered
+    by c, as a round there would curl under the first layer, and all the others
+    rounded by r. Where OCCT cannot, the bed's are left sharp and the others
+    chamfered instead, with a note."""
+    if c:
+        bed = [e for e in convex_creases(solid) if on_bed(e)]
+        try:
+            solid = solid.chamfer(c, None, bed) if bed else solid
+        except OCC_FAILURES:
+            print("could not chamfer the edges on the bed, leaving them sharp")
+    # Not the edges of the bed's chamfers.
+    rest = [e for e in convex_creases(solid) if e.BoundingBox().ymax > c + 0.05]
+    if r and rest:
+        try:
+            return solid.fillet(r, rest)
+        except OCC_FAILURES:
+            print(f"could not round the edges by {r:g}, chamfering them")
+    return solid.chamfer(c, None, rest) if c and rest else solid
+
+
+def chamfered(solid, c, y_min):
+    """solid with its convex creases reaching in front of y_min chamfered."""
+    edges = [e for e in convex_creases(solid) if e.BoundingBox().ymax > y_min + 1e-3]
     return solid.chamfer(c, None, edges) if c and edges else solid
 
 
@@ -428,30 +938,28 @@ def check(h):
 
 def build(h):
     check(h)
-    body = prism(section(h), 0, h.width)
+    body = plate_solid(h).fuse(prism(section(h), 0, h.width))
     for x in (0, h.width - h.wall):
-        body = body.fuse(prism(end_wall(h), x, h.wall))
+        body = body.fuse(end_wall(h, x))
     body = body.clean()
-    if h.r_corner:
-        body = cq.Workplane().add(body).edges("|Y").edges(">Z").fillet(h.r_corner)
-        body = body.val()
-    tools = windows(h) if h.frame else []
-    if h.slot:
-        tools += slots(h)
+    tools = organic_holes(h)
     if tools:
         body = body.cut(*tools)
-    body = chamfered(body.clean(), h.chamfer)
+    # No clean() from here on: it merges the hole tools' conical steps into
+    # invalid faces.
+    body = softened(body, h.soft, h.chamfer)
     if h.screw:
-        # After the chamfer: the countersink is a chamfer already, and in a
-        # 3 mm plate the bore under it is too short for one at each end.
+        # Last: the countersink is a chamfer already, and in a 3 mm plate the
+        # bore under it is too short for one at each end.
         body = body.cut(*screw_holes(h))
     for x in hook_xs(h):
-        # Edges in the plate face or inside it stay sharp: they disappear in
-        # the plate.
+        # Chamfered, not rounded: OCCT cannot round the hooks' sides where
+        # their roots meet the plate face tangentially. Edges in the plate
+        # face or inside it stay sharp: they disappear in the plate.
         hook = prism(hook_outline(h), x - h.hook_width / 2, h.hook_width)
         hook = chamfered(hook, h.chamfer, y_min=h.plate)
         body = body.fuse(hook)
-    return cq.Workplane().add(body.clean())
+    return cq.Workplane().add(body)
 
 
 def as_printed(body):
@@ -476,7 +984,7 @@ def render_png(stl, png):
             str(png),
             "--autocenter",
             "--viewall",
-            "--camera=0,0,0,60,0,215,0",
+            "--camera=0,0,0,70,0,200,0",
             "--imgsize=800,800",
             str(scad),
         ]
@@ -518,8 +1026,16 @@ def main():
         body, str(out.with_suffix(".stl")), tolerance=0.01, angularTolerance=0.1
     )
     cq.exporters.export(body, str(out.with_suffix(".step")))
-    bb = body.val().BoundingBox()
-    size = (bb.xlen, bb.ylen, bb.zlen)
+    # The STL's extent: OCCT's bounding box is loose around curved faces.
+    raw = out.with_suffix(".stl").read_bytes()
+    if raw[:5] == b"solid":
+        v = np.array(
+            [ln.split()[1:] for ln in raw.splitlines() if b"vertex" in ln], float
+        )
+    else:
+        rec = np.dtype([("n", "<f4", 3), ("v", "<f4", (3, 3)), ("a", "<u2")])
+        v = np.frombuffer(raw, rec, offset=84)["v"].reshape(-1, 3)
+    size = tuple(v.max(axis=0) - v.min(axis=0))
     print(
         f"{out.name}: {' x '.join(f'{s:.1f}' for s in size)} mm as printed,"
         f" {body.val().Volume() / 1000:.1f} cm3, valid={body.val().isValid()}"
