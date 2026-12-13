@@ -4,7 +4,7 @@ Zewnętrzny brzeg jest okrągły. Lico jest zaokrąglone na całej szerokości:
 najwyższa jest tylko kwadratowa krawędź przy wnęce na pokrywę gniazda, dalej
 profil opada łukiem (ćwiartka elipsy) do okrągłego brzegu. Wnętrze jest
 puste, a jego ścianki mają 45°, więc ramka drukuje się tyłem do stołu bez
-podpór (pod licem zostaje ok. 9 mm mostka, podparty promieniowymi żebrami).
+podpór (pod licem zostaje ok. 9 mm mostka, podzielony promieniowymi żebrami).
 
 Układ: z = 0 to ściana, z rośnie w stronę patrzącego. Wymiary w mm.
 Uruchomienie:  python polmark_rosa_socket_frame.py   -> polmark_rosa_socket_frame.step + .stl
@@ -34,7 +34,7 @@ class Params:
     # --- druk / pasowanie ---
     clearance: float = 0.2  # luz dodany do otworów (FDM drukuje otwory za małe)
     wall_angle: float = 45.0  # nachylenie ścian wnętrza od pionu (druk bez podpór)
-    ribs: int = 36  # promieniowe żebra pod licem, dzielą mostek na krótkie odcinki
+    ribs: int = 16  # promieniowe żebra (wielokrotność 4), tylko tam, gdzie jest mostek
     rib_w: float = 1.2  # grubość żebra (ok. 3 linie dyszy 0.4)
 
     @property
@@ -112,18 +112,19 @@ def bridge_span(p: Params, theta, sq_half, inner_half, rim_in, n=400):
 
 
 def ribs(p: Params, sq_half, inner_half, rim_in) -> cq.Workplane | None:
-    """Promieniowe żebra tylko pod mostkiem (narożniki i skosy 45° ich nie mają)."""
+    """Promieniowe żebra od ściany przy otworze do zewnętrznej ściany, tylko na
+    kierunkach, gdzie pod licem jest mostek (w narożnikach same skosy 45°).
+    Rozstawione symetrycznie względem boków (przesunięte o pół podziałki)."""
     out = None
+    step = 2 * pi / p.ribs
     for i in range(p.ribs):
-        theta = 2 * pi * i / p.ribs
-        span = bridge_span(p, theta, sq_half, inner_half, rim_in)
-        if not span:
+        theta = step * (i + 0.5)
+        if not bridge_span(p, theta, sq_half, inner_half, rim_in):
             continue
-        r0, r1 = span[0] - 1, span[1] + 1  # wchodzi lekko w ściany 45°
         rib = (
             cq.Workplane("XY")
-            .center((r0 + r1) / 2, 0)
-            .rect(r1 - r0, p.rib_w)
+            .center((p.rim_r + 2) / 2, 0)
+            .rect(p.rim_r + 2, p.rib_w)  # przycina je wnętrze skorupy
             .extrude(p.h_top + 4)
             .translate((0, 0, -2))
             .rotate((0, 0, 0), (0, 0, 1), degrees(theta))
