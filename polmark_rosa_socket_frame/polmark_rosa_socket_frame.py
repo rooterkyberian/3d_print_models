@@ -4,7 +4,7 @@ Zewnętrzny brzeg jest okrągły. Lico jest zaokrąglone na całej szerokości:
 najwyższa jest tylko kwadratowa krawędź przy wnęce na pokrywę gniazda, dalej
 profil opada łukiem (ćwiartka elipsy) do okrągłego brzegu. Wnętrze jest
 puste, a jego ścianki mają 45°, więc ramka drukuje się tyłem do stołu bez
-podpór (pod licem zostaje tylko ok. 9 mm mostka).
+podpór (pod licem zostaje ok. 9 mm mostka, podparty promieniowymi żebrami).
 
 Układ: z = 0 to ściana, z rośnie w stronę patrzącego. Wymiary w mm.
 Uruchomienie:  python polmark_rosa_socket_frame.py   -> polmark_rosa_socket_frame.step + .stl
@@ -34,6 +34,8 @@ class Params:
     # --- druk / pasowanie ---
     clearance: float = 0.2  # luz dodany do otworów (FDM drukuje otwory za małe)
     wall_angle: float = 45.0  # nachylenie ścian wnętrza od pionu (druk bez podpór)
+    ribs: int = 36  # promieniowe żebra pod licem, dzielą mostek na krótkie odcinki
+    rib_w: float = 1.2  # grubość żebra (ok. 3 linie dyszy 0.4)
 
     @property
     def rim_r(self) -> float:
@@ -124,6 +126,19 @@ def make_frame(p: Params | None = None) -> cq.Workplane:
         .intersect(outer_wall)
         .cut(inner_wall)
     )
+    if p.ribs:
+        rib_len = p.rim_r + 2
+        rib = (
+            cq.Workplane("XY")
+            .center(rib_len / 2, 0)
+            .rect(rib_len, p.rib_w)
+            .extrude(h + 2)
+            .translate((0, 0, -2))
+        )
+        ribs = rib
+        for i in range(1, p.ribs):
+            ribs = ribs.union(rib.rotate((0, 0, 0), (0, 0, 1), 360 * i / p.ribs))
+        cavity = cavity.cut(ribs)
 
     return (
         body.cut(rbox(hole_c, p.hole_r, -1, p.h_top + 1))  # otwór przelotowy
