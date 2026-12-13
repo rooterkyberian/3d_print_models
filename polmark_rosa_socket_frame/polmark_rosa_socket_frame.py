@@ -12,7 +12,7 @@ W CQ-editor model wyświetli się automatycznie (show_object).
 """
 
 from dataclasses import dataclass
-from math import copysign, cos, pi, sin, sqrt
+from math import asin, copysign, cos, degrees, hypot, pi, radians, sin, sqrt, tan
 
 import cadquery as cq
 
@@ -93,6 +93,45 @@ def domed_ring(sq_half, sq_r, rim_r, z_bot, z_edge, z_top, n_sec=12, n_pts=180):
     return base.union(dome)
 
 
+def bridge_span(p: Params, theta, sq_half, inner_half, rim_in, n=400):
+    """Zakres promieni na kierunku theta, gdzie sufit wnętrza to lico (mostek),
+    a nie któraś ze ścian 45°. None, gdy obie ściany schodzą się pod licem."""
+    tan_a = tan(radians(p.wall_angle))
+    c, s_ = abs(cos(theta)), abs(sin(theta))
+    s = hypot(*square_ray(sq_half, p.recess_r, theta))
+    b = p.h_top - p.shell_t - p.edge_h
+    hits = []
+    for i in range(n + 1):
+        r = s + (rim_in - s) * i / n
+        z_dome = p.edge_h + b * cos(asin(min((r - s) / (rim_in - s), 1)))
+        z_in = (r * max(c, s_) - inner_half) / tan_a  # ostrosłup przy otworze
+        z_out = (rim_in - r) / tan_a  # stożek przy brzegu
+        if z_dome < min(z_in, z_out):
+            hits.append(r)
+    return (hits[0], hits[-1]) if hits else None
+
+
+def ribs(p: Params, sq_half, inner_half, rim_in) -> cq.Workplane | None:
+    """Promieniowe żebra tylko pod mostkiem (narożniki i skosy 45° ich nie mają)."""
+    out = None
+    for i in range(p.ribs):
+        theta = 2 * pi * i / p.ribs
+        span = bridge_span(p, theta, sq_half, inner_half, rim_in)
+        if not span:
+            continue
+        r0, r1 = span[0] - 1, span[1] + 1  # wchodzi lekko w ściany 45°
+        rib = (
+            cq.Workplane("XY")
+            .center((r0 + r1) / 2, 0)
+            .rect(r1 - r0, p.rib_w)
+            .extrude(p.h_top + 4)
+            .translate((0, 0, -2))
+            .rotate((0, 0, 0), (0, 0, 1), degrees(theta))
+        )
+        out = rib if out is None else out.union(rib)
+    return out
+
+
 def make_frame(p: Params | None = None) -> cq.Workplane:
     p = p or Params()
     hole_c = p.hole + p.clearance
@@ -126,19 +165,9 @@ def make_frame(p: Params | None = None) -> cq.Workplane:
         .intersect(outer_wall)
         .cut(inner_wall)
     )
-    if p.ribs:
-        rib_len = p.rim_r + 2
-        rib = (
-            cq.Workplane("XY")
-            .center(rib_len / 2, 0)
-            .rect(rib_len, p.rib_w)
-            .extrude(h + 2)
-            .translate((0, 0, -2))
-        )
-        ribs = rib
-        for i in range(1, p.ribs):
-            ribs = ribs.union(rib.rotate((0, 0, 0), (0, 0, 1), 360 * i / p.ribs))
-        cavity = cavity.cut(ribs)
+    rib_set = ribs(p, sq_half, hole_c / 2 + t, p.rim_r - t) if p.ribs else None
+    if rib_set is not None:
+        cavity = cavity.cut(rib_set)
 
     return (
         body.cut(rbox(hole_c, p.hole_r, -1, p.h_top + 1))  # otwór przelotowy
