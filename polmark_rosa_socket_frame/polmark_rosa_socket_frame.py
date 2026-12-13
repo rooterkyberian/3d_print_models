@@ -2,7 +2,9 @@
 
 Zewnętrzny brzeg jest okrągły. Lico jest zaokrąglone na całej szerokości:
 najwyższa jest tylko kwadratowa krawędź przy wnęce na pokrywę gniazda, dalej
-profil opada łukiem (ćwiartka elipsy) do okrągłego brzegu.
+profil opada łukiem (ćwiartka elipsy) do okrągłego brzegu. Wnętrze jest
+puste, a jego ścianki mają 45°, więc ramka drukuje się tyłem do stołu bez
+podpór (pod licem zostaje tylko ok. 8 mm mostka).
 
 Układ: z = 0 to ściana, z rośnie w stronę patrzącego. Wymiary w mm.
 Uruchomienie:  python polmark_rosa_socket_frame.py   -> polmark_rosa_socket_frame.step + .stl
@@ -31,8 +33,7 @@ class Params:
     hole_r: float = 1.0  # promień narożników otworu przelotowego
     # --- druk / pasowanie ---
     clearance: float = 0.2  # luz dodany do otworów (FDM drukuje otwory za małe)
-    collar_w: float = 2.0  # grubość wewnętrznego kołnierza pod półką
-    collar_z0: float = 3.0  # dolna krawędź kołnierza (0 = do ściany, druk bez podpór)
+    wall_angle: float = 45.0  # nachylenie ścian wnętrza od pionu (druk bez podpór)
 
     @property
     def rim_r(self) -> float:
@@ -92,17 +93,35 @@ def make_frame(p: Params | None = None) -> cq.Workplane:
     p = p or Params()
     hole_c = p.hole + p.clearance
     recess_c = p.hole + 2 * p.lip_w + p.clearance
-    collar_outer = recess_c + 2 * p.collar_w
     # lico startuje 0.5 mm wewnątrz wnęki, którą potem wycinamy - unika to
     # pokrywających się ścian przy booleanach (najwyższa krawędź = brzeg wnęki)
     sq_half = recess_c / 2 - 0.5
     t = p.shell_t
 
     body = domed_ring(sq_half, p.recess_r, p.rim_r, 0, p.edge_h, p.h_top)
-    # wnętrze skorupy: ten sam profil przesunięty o grubość ścianki
-    cavity = domed_ring(
-        sq_half, p.recess_r, p.rim_r - t, -1, p.edge_h, p.h_top - t
-    ).cut(rbox(collar_outer, p.recess_r + p.collar_w, p.collar_z0, p.h_top + 1))
+    # wnętrze skorupy: profil lica przesunięty o grubość ścianki, ale ścianki
+    # przy otworze i przy brzegu rozchodzą się pod kątem wall_angle od pionu,
+    # więc wnętrze drukuje się tyłem do stołu bez podpór (zostaje tylko
+    # krótki mostek pod licem tam, gdzie oba skosy spotykają lico)
+    h = p.h_top + 2
+    taper = p.wall_angle
+    inner_wall = (  # ostrosłup rozszerzający się do góry wokół otworu
+        cq.Workplane("XY")
+        .workplane(offset=-1)
+        .rect(hole_c + 2 * t - 2, hole_c + 2 * t - 2)
+        .extrude(h, taper=-taper)
+    )
+    outer_wall = (  # stożek zwężający się do góry wewnątrz okrągłego brzegu
+        cq.Workplane("XY")
+        .workplane(offset=-1)
+        .circle(p.rim_r - t + 1)
+        .extrude(h, taper=taper)
+    )
+    cavity = (
+        domed_ring(sq_half, p.recess_r, p.rim_r - t, -1, p.edge_h, p.h_top - t)
+        .intersect(outer_wall)
+        .cut(inner_wall)
+    )
 
     return (
         body.cut(rbox(hole_c, p.hole_r, -1, p.h_top + 1))  # otwór przelotowy
