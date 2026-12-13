@@ -4,7 +4,7 @@ Zewnętrzny brzeg jest okrągły. Lico jest zaokrąglone na całej szerokości:
 najwyższa jest tylko kwadratowa krawędź przy wnęce na pokrywę gniazda, dalej
 profil opada łukiem (ćwiartka elipsy) do okrągłego brzegu. Wnętrze jest
 puste, a jego ścianki mają 45°, więc ramka drukuje się tyłem do stołu bez
-podpór (pod licem zostaje tylko ok. 8 mm mostka).
+podpór (pod licem zostaje tylko ok. 9 mm mostka).
 
 Układ: z = 0 to ściana, z rośnie w stronę patrzącego. Wymiary w mm.
 Uruchomienie:  python polmark_rosa_socket_frame.py   -> polmark_rosa_socket_frame.step + .stl
@@ -26,7 +26,7 @@ class Params:
     lip_z: float = 6.0  # wysokość górnej powierzchni półki
     h_top: float = 9.0  # wysokość krawędzi przy gnieździe (najwyższy punkt)
     # --- kształt ---
-    edge_h: float = 2.0  # wysokość ramki na zewnętrznym brzegu
+    edge_h: float = 0.0  # wysokość pionowego brzegu (0 = lico schodzi do ściany)
     shell_t: float = 1.8  # grubość skorupy (lico + boczna ścianka)
     rim_extra: float = 3.0  # o ile okrąg jest większy od okręgu opisanego na kwadracie
     recess_r: float = 2.0  # promień narożników wnęki na pokrywę
@@ -82,11 +82,13 @@ def domed_ring(sq_half, sq_r, rim_r, z_bot, z_edge, z_top, n_sec=12, n_pts=180):
             for (x, y), th in zip(sq, thetas)
         ]
         wires.append(cq.Wire.assembleEdges([cq.Edge.makeSpline(pts, periodic=True)]))
-    dome = cq.Solid.makeLoft(wires, ruled=False)
+    dome = cq.Workplane("XY").add(cq.Solid.makeLoft(wires, ruled=False))
+    if z_edge <= z_bot:  # lico schodzi do samego spodu - bez walca
+        return dome
     base = (
         cq.Workplane("XY").workplane(offset=z_bot).circle(rim_r).extrude(z_edge - z_bot)
     )
-    return base.union(cq.Workplane("XY").add(dome))
+    return base.union(dome)
 
 
 def make_frame(p: Params | None = None) -> cq.Workplane:
