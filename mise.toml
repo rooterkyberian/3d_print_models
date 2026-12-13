@@ -5,3 +5,7 @@ experimental = true # conda backend (CalculiX)
 python = "3.12"
 uv = "latest"
 "conda:calculix" = "2.23"
+
+[tasks.build]
+description = "Build models: all, or the given directories (e.g. mise run build key_hanger)"
+run = "uv run build_models.py"
