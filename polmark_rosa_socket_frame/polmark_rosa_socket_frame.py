@@ -1,8 +1,8 @@
 """Ramka do gniazdka – mniejszy zamiennik Polmark Rosa (CadQuery).
 
-Lico jest zaokrąglone na całej szerokości: najwyższa jest tylko krawędź
-przy wnęce na pokrywę gniazda, dalej profil opada łukiem (ćwiartka elipsy)
-do zewnętrznego brzegu. Narożniki są ścięte "na ukos" jak w ramce obrazu.
+Zewnętrzny brzeg jest okrągły. Lico jest zaokrąglone na całej szerokości:
+najwyższa jest tylko kwadratowa krawędź przy wnęce na pokrywę gniazda, dalej
+profil opada łukiem (ćwiartka elipsy) do okrągłego brzegu.
 
 Układ: z = 0 to ściana, z rośnie w stronę patrzącego. Wymiary w mm.
 Uruchomienie:  python polmark_rosa_socket_frame.py   -> polmark_rosa_socket_frame.step + .stl
@@ -10,7 +10,7 @@ W CQ-editor model wyświetli się automatycznie (show_object).
 """
 
 from dataclasses import dataclass
-from math import cos, pi, sin
+from math import copysign, cos, pi, sin, sqrt
 
 import cadquery as cq
 
@@ -18,7 +18,7 @@ import cadquery as cq
 @dataclass
 class Params:
     # --- wymiary zmierzone ---
-    outer: float = 67.8  # zewnętrzny bok ramki
+    outer: float = 67.8  # bok poprzedniej, kwadratowej ramki (odniesienie dla rim_r)
     hole: float = 52.0  # otwór przelotowy (wewnętrzny kwadrat)
     lip_w: float = 1.1  # szerokość półki pod pokrywę gniazda
     lip_z: float = 6.0  # wysokość górnej powierzchni półki
@@ -26,13 +26,18 @@ class Params:
     # --- kształt ---
     edge_h: float = 2.0  # wysokość ramki na zewnętrznym brzegu
     shell_t: float = 1.8  # grubość skorupy (lico + boczna ścianka)
-    outer_r: float = 1.0  # promień pionowych narożników zewnętrznych
+    rim_extra: float = 3.0  # o ile okrąg jest większy od okręgu opisanego na kwadracie
     recess_r: float = 2.0  # promień narożników wnęki na pokrywę
     hole_r: float = 1.0  # promień narożników otworu przelotowego
     # --- druk / pasowanie ---
     clearance: float = 0.2  # luz dodany do otworów (FDM drukuje otwory za małe)
     collar_w: float = 2.0  # grubość wewnętrznego kołnierza pod półką
     collar_z0: float = 3.0  # dolna krawędź kołnierza (0 = do ściany, druk bez podpór)
+
+    @property
+    def rim_r(self) -> float:
+        """Promień okrągłego brzegu: okrąg opisany na kwadracie outer x outer + rim_extra."""
+        return self.outer / 2 * sqrt(2) + self.rim_extra
 
 
 def rbox(size: float, r: float, z0: float, z1: float) -> cq.Workplane:
@@ -47,38 +52,40 @@ def rbox(size: float, r: float, z0: float, z1: float) -> cq.Workplane:
     )
 
 
-def arc_pts(x0, z_edge, a, b, n=10):
-    """Ćwiartka elipsy od zewnętrznego brzegu (pion) do krawędzi przy gnieździe (poziom)."""
-    return [
-        (x0 + a * sin(t), z_edge + b * cos(t))
-        for t in (pi / 2 * (1 - i / n) for i in range(n + 1))
-    ]
+def square_ray(half: float, r: float, theta: float) -> tuple[float, float]:
+    """Punkt na kwadracie o boku 2*half (narożniki R=r) wzdłuż promienia pod kątem theta."""
+    c, s = cos(theta), sin(theta)
+    d = half / max(abs(c), abs(s))  # przecięcie z ostrym kwadratem
+    x, y = d * c, d * s
+    k = half - r  # środek łuku narożnika
+    if abs(x) > k and abs(y) > k:  # promień trafia w zaokrąglony narożnik
+        cx, cy = copysign(k, c), copysign(k, s)
+        b = c * cx + s * cy  # rozwiązanie |t*u - C| = r
+        d = b + sqrt(b * b - (cx * cx + cy * cy - r * r))
+        x, y = d * c, d * s
+    return x, y
 
 
-def domed_prism(half_w, r_in, z_bot, z_edge, z_top, length):
-    """Pryzmat o przekroju: płaski spód, pionowe boki do z_edge, łuki do z_top, płaski środek."""
-    a, b = half_w - r_in, z_top - z_edge
-    right = arc_pts(r_in, z_edge, a, b)  # (half_w, z_edge) -> (r_in, z_top)
-    left = [(-x, z) for x, z in reversed(right)]  # (-r_in, z_top) -> (-half_w, z_edge)
-    return (
-        cq.Workplane("XZ")
-        .moveTo(-half_w, z_bot)
-        .lineTo(half_w, z_bot)
-        .lineTo(half_w, z_edge)
-        .spline(right[1:], tangents=[(0, 1), (-1, 0)], includeCurrent=True)
-        .lineTo(-r_in, z_top)
-        .spline(left[1:], tangents=[(-1, 0), (0, -1)], includeCurrent=True)
-        .close()
-        .extrude(length / 2, both=True)
+def domed_ring(sq_half, sq_r, rim_r, z_bot, z_edge, z_top, n_sec=12, n_pts=180):
+    """Bryła: walec do z_edge, wyżej lico opadające łukiem (ćwiartka elipsy)
+    od kwadratu przy gnieździe (z_top) do okrągłego brzegu (z_edge)."""
+    b = z_top - z_edge
+    thetas = [2 * pi * j / n_pts for j in range(n_pts)]
+    sq = [square_ray(sq_half, sq_r, th) for th in thetas]
+    wires = []
+    for i in range(n_sec + 1):
+        u = pi / 2 * i / n_sec  # 0 = krawędź przy gnieździe, pi/2 = brzeg
+        f, z = sin(u), z_edge + b * cos(u)
+        pts = [
+            cq.Vector(x + (rim_r * cos(th) - x) * f, y + (rim_r * sin(th) - y) * f, z)
+            for (x, y), th in zip(sq, thetas)
+        ]
+        wires.append(cq.Wire.assembleEdges([cq.Edge.makeSpline(pts, periodic=True)]))
+    dome = cq.Solid.makeLoft(wires, ruled=False)
+    base = (
+        cq.Workplane("XY").workplane(offset=z_bot).circle(rim_r).extrude(z_edge - z_bot)
     )
-
-
-def mitred(half_w, r_in, z_bot, z_edge, z_top, corner_r):
-    """Przecięcie dwóch prostopadłych pryzmatów = profil na 4 bokach, narożniki na ukos."""
-    L = 2 * half_w + 4
-    px = domed_prism(half_w, r_in, z_bot, z_edge, z_top, L)
-    py = px.rotate((0, 0, 0), (0, 0, 1), 90)
-    return px.intersect(py).intersect(rbox(2 * half_w, corner_r, z_bot - 1, z_top + 1))
+    return base.union(cq.Workplane("XY").add(dome))
 
 
 def make_frame(p: Params | None = None) -> cq.Workplane:
@@ -86,14 +93,15 @@ def make_frame(p: Params | None = None) -> cq.Workplane:
     hole_c = p.hole + p.clearance
     recess_c = p.hole + 2 * p.lip_w + p.clearance
     collar_outer = recess_c + 2 * p.collar_w
-    r_in = recess_c / 2  # tu jest najwyższa krawędź
-    half = p.outer / 2
+    # lico startuje 0.5 mm wewnątrz wnęki, którą potem wycinamy - unika to
+    # pokrywających się ścian przy booleanach (najwyższa krawędź = brzeg wnęki)
+    sq_half = recess_c / 2 - 0.5
     t = p.shell_t
 
-    body = mitred(half, r_in, 0, p.edge_h, p.h_top, p.outer_r)
+    body = domed_ring(sq_half, p.recess_r, p.rim_r, 0, p.edge_h, p.h_top)
     # wnętrze skorupy: ten sam profil przesunięty o grubość ścianki
-    cavity = mitred(
-        half - t, r_in, -1, p.edge_h, p.h_top - t, max(p.outer_r - t, 0.3)
+    cavity = domed_ring(
+        sq_half, p.recess_r, p.rim_r - t, -1, p.edge_h, p.h_top - t
     ).cut(rbox(collar_outer, p.recess_r + p.collar_w, p.collar_z0, p.h_top + 1))
 
     return (
@@ -114,8 +122,13 @@ elif __name__ == "__main__":
     cq.exporters.export(
         frame, "polmark_rosa_socket_frame.stl", tolerance=0.01, angularTolerance=0.1
     )
-    bb = frame.val().BoundingBox()
+    # BoundingBox() jest luźny dla powierzchni B-spline - liczymy z siatki
+    verts = frame.val().tessellate(0.05)[0]
+    size = [
+        max(getattr(v, a) for v in verts) - min(getattr(v, a) for v in verts)
+        for a in "xyz"
+    ]
     print(
-        f"bbox: {bb.xlen:.2f} x {bb.ylen:.2f} x {bb.zlen:.2f} mm, "
+        f"bbox: {size[0]:.2f} x {size[1]:.2f} x {size[2]:.2f} mm, "
         f"objętość: {frame.val().Volume() / 1000:.2f} cm³, valid: {frame.val().isValid()}"
     )
