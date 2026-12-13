@@ -1,10 +1,9 @@
 """Ramka do gniazdka – mniejszy zamiennik Polmark Rosa (CadQuery).
 
-Zewnętrzny brzeg jest okrągły. Lico jest zaokrąglone na całej szerokości:
-najwyższa jest tylko kwadratowa krawędź przy wnęce na pokrywę gniazda, dalej
-profil opada łukiem (ćwiartka elipsy) do okrągłego brzegu. Wnętrze jest
-puste, a jego ścianki mają 45°, więc ramka drukuje się tyłem do stołu bez
-podpór (pod licem zostaje ok. 9 mm mostka, podzielony promieniowymi żebrami).
+Zewnętrzny brzeg jest okrągły. Lico ma wklęsły profil "wulkanu": od brzegu
+wznosi się łagodnie, a przy wnęce na pokrywę gniazda coraz stromiej, kończąc
+się wąskim płaskim grzbietem. Wnętrze jest puste tylko tam, gdzie da się je
+zamknąć ściankami 45°, więc ramka drukuje się tyłem do stołu bez podpór.
 
 Układ: z = 0 to ściana, z rośnie w stronę patrzącego. Wymiary w mm.
 Uruchomienie:  python polmark_rosa_socket_frame.py   -> polmark_rosa_socket_frame.step + .stl
@@ -12,7 +11,7 @@ W CQ-editor model wyświetli się automatycznie (show_object).
 """
 
 from dataclasses import dataclass
-from math import asin, copysign, cos, degrees, hypot, pi, radians, sin, sqrt, tan
+from math import acos, copysign, cos, degrees, hypot, pi, radians, sin, sqrt, tan
 
 import cadquery as cq
 
@@ -33,6 +32,12 @@ class Params:
     hole_r: float = 1.0  # promień narożników otworu przelotowego
     # --- druk / pasowanie ---
     clearance: float = 0.2  # luz dodany do otworów (FDM drukuje otwory za małe)
+    top_w: float = (
+        1.2  # szerokość płaskiego grzbietu wokół wnęki (krawędź nie jest nożem)
+    )
+    flare: float = 0.6  # profil "wulkan": 0..1, im mniej, tym łagodniej przy brzegu
+    outer_inset: float = 12.0  # o ile zewnętrzny skos wnętrza jest odsunięty od brzegu
+    # (płaskie lico przy brzegu nie może być sufitem - pod nim jest pełny materiał)
     wall_angle: float = 45.0  # nachylenie ścian wnętrza od pionu (druk bez podpór)
     ribs: int = 16  # promieniowe żebra (wielokrotność 4), tylko tam, gdzie jest mostek
     rib_w: float = 1.2  # grubość żebra (ok. 3 linie dyszy 0.4)
@@ -69,21 +74,54 @@ def square_ray(half: float, r: float, theta: float) -> tuple[float, float]:
     return x, y
 
 
-def domed_ring(sq_half, sq_r, rim_r, z_bot, z_edge, z_top, n_sec=12, n_pts=180):
-    """Bryła: walec do z_edge, wyżej lico opadające łukiem (ćwiartka elipsy)
-    od kwadratu przy gnieździe (z_top) do okrągłego brzegu (z_edge)."""
+def face_profile(f_flare: float, i: float) -> tuple[float, float]:
+    """Wklęsły profil lica ("wulkan"): i = 0 przy gnieździe, 1 przy brzegu.
+    Zwraca (udział drogi poziomej, udział wysokości). Ćwiartka elipsy przycięta
+    tak, że przy gnieździe ściana jest pionowa, a przy brzegu łagodna, ale nie
+    płaska (cos kąta końcowego = f_flare), żeby brzeg nie był nożem."""
+    phi_e = acos(f_flare)
+    phi = phi_e * i
+    return (1 - cos(phi)) / (1 - f_flare), 1 - sin(phi) / sin(phi_e)
+
+
+def face_height(f_flare: float, frac: float) -> float:
+    """Odwrotność face_profile: udział wysokości dla udziału drogi poziomej."""
+    phi = acos(1 - min(max(frac, 0), 1) * (1 - f_flare))
+    return 1 - sin(phi) / sin(acos(f_flare))
+
+
+def domed_ring(
+    sq_half,
+    sq_r,
+    rim_r,
+    z_bot,
+    z_edge,
+    z_top,
+    flare=0.6,
+    top_w=1.2,
+    n_sec=16,
+    n_pts=180,
+):
+    """Bryła: walec do z_edge, wyżej wklęsłe lico ("wulkan") od kwadratu przy
+    gnieździe (z_top) do okrągłego brzegu (z_edge). Lico zaczyna się top_w od
+    brzegu wnęki: płaski grzbiet daje krawędzi grubość i oddziela lico od
+    ścian wnęki wycinanej później."""
     b = z_top - z_edge
     thetas = [2 * pi * j / n_pts for j in range(n_pts)]
-    sq = [square_ray(sq_half, sq_r, th) for th in thetas]
+    sq = [square_ray(sq_half + top_w, sq_r + top_w, th) for th in thetas]
+
+    def wire(pts):
+        return cq.Wire.assembleEdges([cq.Edge.makeSpline(pts, periodic=True)])
+
     wires = []
     for i in range(n_sec + 1):
-        u = pi / 2 * i / n_sec  # 0 = krawędź przy gnieździe, pi/2 = brzeg
-        f, z = sin(u), z_edge + b * cos(u)
+        f, h = face_profile(flare, i / n_sec)
+        z = z_edge + b * h
         pts = [
             cq.Vector(x + (rim_r * cos(th) - x) * f, y + (rim_r * sin(th) - y) * f, z)
             for (x, y), th in zip(sq, thetas)
         ]
-        wires.append(cq.Wire.assembleEdges([cq.Edge.makeSpline(pts, periodic=True)]))
+        wires.append(wire(pts))
     dome = cq.Workplane("XY").add(cq.Solid.makeLoft(wires, ruled=False))
     if z_edge <= z_bot:  # lico schodzi do samego spodu - bez walca
         return dome
@@ -98,14 +136,14 @@ def bridge_span(p: Params, theta, sq_half, inner_half, rim_in, n=400):
     a nie któraś ze ścian 45°. None, gdy obie ściany schodzą się pod licem."""
     tan_a = tan(radians(p.wall_angle))
     c, s_ = abs(cos(theta)), abs(sin(theta))
-    s = hypot(*square_ray(sq_half, p.recess_r, theta))
+    s = hypot(*square_ray(sq_half + p.top_w, p.recess_r + p.top_w, theta))
     b = p.h_top - p.shell_t - p.edge_h
     hits = []
     for i in range(n + 1):
         r = s + (rim_in - s) * i / n
-        z_dome = p.edge_h + b * cos(asin(min((r - s) / (rim_in - s), 1)))
+        z_dome = p.edge_h + b * face_height(p.flare, (r - s) / (rim_in - s))
         z_in = (r * max(c, s_) - inner_half) / tan_a  # ostrosłup przy otworze
-        z_out = (rim_in - r) / tan_a  # stożek przy brzegu
+        z_out = (rim_in - p.outer_inset - r) / tan_a  # stożek przy brzegu
         if z_dome < min(z_in, z_out):
             hits.append(r)
     return (hits[0], hits[-1]) if hits else None
@@ -137,12 +175,12 @@ def make_frame(p: Params | None = None) -> cq.Workplane:
     p = p or Params()
     hole_c = p.hole + p.clearance
     recess_c = p.hole + 2 * p.lip_w + p.clearance
-    # lico startuje 0.5 mm wewnątrz wnęki, którą potem wycinamy - unika to
-    # pokrywających się ścian przy booleanach (najwyższa krawędź = brzeg wnęki)
-    sq_half = recess_c / 2 - 0.5
+    sq_half = recess_c / 2  # najwyższa krawędź = brzeg wnęki
     t = p.shell_t
 
-    body = domed_ring(sq_half, p.recess_r, p.rim_r, 0, p.edge_h, p.h_top)
+    body = domed_ring(
+        sq_half, p.recess_r, p.rim_r, 0, p.edge_h, p.h_top, p.flare, p.top_w
+    )
     # wnętrze skorupy: profil lica przesunięty o grubość ścianki, ale ścianki
     # przy otworze i przy brzegu rozchodzą się pod kątem wall_angle od pionu,
     # więc wnętrze drukuje się tyłem do stołu bez podpór (zostaje tylko
@@ -158,11 +196,20 @@ def make_frame(p: Params | None = None) -> cq.Workplane:
     outer_wall = (  # stożek zwężający się do góry wewnątrz okrągłego brzegu
         cq.Workplane("XY")
         .workplane(offset=-1)
-        .circle(p.rim_r - t + 1)
+        .circle(p.rim_r - t - p.outer_inset + 1)
         .extrude(h, taper=taper)
     )
     cavity = (
-        domed_ring(sq_half, p.recess_r, p.rim_r - t, -1, p.edge_h, p.h_top - t)
+        domed_ring(
+            sq_half,
+            p.recess_r,
+            p.rim_r - t,
+            -1,
+            p.edge_h,
+            p.h_top - t,
+            p.flare,
+            p.top_w,
+        )
         .intersect(outer_wall)
         .cut(inner_wall)
     )
