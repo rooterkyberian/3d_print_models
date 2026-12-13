@@ -28,7 +28,7 @@ class Params:
     # --- kształt ---
     edge_h: float = 0.0  # wysokość pionowego brzegu (0 = lico schodzi do ściany)
     shell_t: float = 1.8  # grubość skorupy (lico + boczna ścianka)
-    rim_extra: float = 3.0  # o ile okrąg jest większy od okręgu opisanego na kwadracie
+    rim_extra: float = 0.0  # o ile okrąg jest większy od okręgu opisanego na kwadracie
     recess_r: float = 2.0  # promień narożników wnęki na pokrywę
     hole_r: float = 1.0  # promień narożników otworu przelotowego
     # --- druk / pasowanie ---
