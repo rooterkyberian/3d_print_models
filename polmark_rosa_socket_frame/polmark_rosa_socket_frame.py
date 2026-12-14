@@ -224,15 +224,26 @@ def make_frame(p: Params | None = None) -> cq.Workplane:
     )
     if p.undercut <= 0:
         return frame.cut(cavity)
-    # podcięcie: ostrosłup zwężający się pod kątem 45° od ściany (z = 0) do
-    # ściany otworu na wysokości undercut; sufit 45° drukuje się bez podpór
+    # podcięcie: obrys otworu odsunięty o (undercut - z), czyli ściany i
+    # zaokrąglone (stożkowe) narożniki wszędzie pod 45° - także na przekątnej,
+    # więc drukuje się bez podpór; sięga ściany otworu na wysokości undercut
     u = p.undercut + 1
-    return frame.cut(
+
+    def outline(off, z):
+        return (
+            cq.Sketch()
+            .rect(hole_c + 2 * off, hole_c + 2 * off)
+            .vertices()
+            .fillet(p.hole_r + off)
+            .moved(cq.Location(cq.Vector(0, 0, z)))
+        )
+
+    cone = (
         cq.Workplane("XY")
-        .workplane(offset=-1)
-        .rect(hole_c + 2 * u, hole_c + 2 * u)
-        .extrude(u, taper=45)
+        .placeSketch(outline(u, -1), outline(0, p.undercut))
+        .loft(ruled=True)
     )
+    return frame.cut(cone)
 
 
 params = Params()
