@@ -36,6 +36,8 @@ class Params:
         1.2  # szerokość płaskiego grzbietu wokół wnęki (krawędź nie jest nożem)
     )
     flare: float = 0.6  # profil "wulkan": 0..1, im mniej, tym łagodniej przy brzegu
+    undercut: float = 5.0  # wysokość podcięcia 45° od strony ściany wokół otworu
+    # (0 = bez podcięcia, za to z pustym wnętrzem pod licem)
     outer_inset: float = 12.0  # o ile zewnętrzny skos wnętrza jest odsunięty od brzegu
     # (płaskie lico przy brzegu nie może być sufitem - pod nim jest pełny materiał)
     wall_angle: float = 45.0  # nachylenie ścian wnętrza od pionu (druk bez podpór)
@@ -217,10 +219,19 @@ def make_frame(p: Params | None = None) -> cq.Workplane:
     if rib_set is not None:
         cavity = cavity.cut(rib_set)
 
-    return (
-        body.cut(rbox(hole_c, p.hole_r, -1, p.h_top + 1))  # otwór przelotowy
-        .cut(rbox(recess_c, p.recess_r, p.lip_z, p.h_top + 1))  # wnęka nad półką
-        .cut(cavity)
+    frame = body.cut(rbox(hole_c, p.hole_r, -1, p.h_top + 1)).cut(  # otwór
+        rbox(recess_c, p.recess_r, p.lip_z, p.h_top + 1)  # wnęka nad półką
+    )
+    if p.undercut <= 0:
+        return frame.cut(cavity)
+    # podcięcie: ostrosłup zwężający się pod kątem 45° od ściany (z = 0) do
+    # ściany otworu na wysokości undercut; sufit 45° drukuje się bez podpór
+    u = p.undercut + 1
+    return frame.cut(
+        cq.Workplane("XY")
+        .workplane(offset=-1)
+        .rect(hole_c + 2 * u, hole_c + 2 * u)
+        .extrude(u, taper=45)
     )
 
 
