@@ -95,24 +95,13 @@ def section(p):
             edgecolor="#795921",
         )
     )
-    # Front level: cut back to the shelf wall between the collars, and to the
-    # rope axis in the collars, where a tube encloses the rope (mid tone).
-    k = RX - (W / 2 - CH)
-    TO = min(c["tube_outer_radius_mm"], W / 2 - RX)
+    # Front level: the full outline in the collars, cut back to the shelf wall
+    # between them (mid tone).
     rx.add_patch(
         Polygon(
             mirror(
                 np.array(
-                    [
-                        (W / 2 - CH, -H / 2),
-                        (RX, -H / 2 + k),
-                        (RX, -CY),
-                        (SH, -CY),
-                        (SH, CY),
-                        (RX, CY),
-                        (RX, H / 2 - k),
-                        (W / 2 - CH, H / 2),
-                    ]
+                    [lo[0], lo[1], (W / 2, -CY), (SH, -CY), (SH, CY), (W / 2, CY)] + hi
                 )
             ),
             closed=True,
@@ -120,21 +109,6 @@ def section(p):
             edgecolor="#795921",
         )
     )
-    for sx in [-1, 1]:
-        for sy in [-1, 1]:
-            rx.add_patch(
-                Polygon(
-                    [
-                        (sx * RX, sy * CY),
-                        (sx * (RX + TO), sy * CY),
-                        (sx * (RX + TO), sy * (H / 2 - k - TO)),
-                        (sx * RX, sy * (H / 2 - k)),
-                    ],
-                    closed=True,
-                    facecolor="#e2c88f",
-                    edgecolor="#795921",
-                )
-            )
     for yc, lo, hi in c["pockets"]:
         rx.add_patch(
             FancyBboxPatch(
@@ -191,7 +165,9 @@ def section(p):
     rx.set_ylim(-H / 2 - 19, H / 2 + 24)
     rx.set_aspect("equal")
     rx.axis("off")
-    rx.set_title("Rope channels\ntube collars, open seat between", fontsize=12, pad=16)
+    rx.set_title(
+        "Rope channels\nclosed collars, open seat between", fontsize=12, pad=16
+    )
     rx.text(
         0,
         -H / 2 - 14,
