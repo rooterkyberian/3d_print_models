@@ -70,17 +70,15 @@ SWEEP_OVERSIZE, RIM_DIP = 0.1, 0.05
 # round with CORNER_R.
 END_FACE, CORNER_R = 55.0, 2.5
 # The rope is enclosed only in COLLAR-long tunnels at each end, around the
-# exits, which are also full width. Between them it runs straight and presses
-# on nothing, so above the rope axis the side is cut back to a shelf wall,
-# leaving an open half-pipe seat: nothing to bridge when printing, and a short
-# tunnel to thread. COLLAR leaves 3 mm beyond the EXIT_R trough. The shelf wall
-# sits SHELF_IN outboard of the bore's inner side, so its root and fillet fall
-# inside the bore.
+# exits, which keep the board's full width and height. Cutting the front down
+# to a tube there saved only 1 to 5 cm3, but the thin wall outside the bore
+# was the first place to shear between layers under load. Between the collars
+# the rope runs straight and presses on nothing, so above its axis the side is
+# cut back to a shelf wall, leaving an open half-pipe seat: nothing to bridge
+# when printing, and a short tunnel to thread. COLLAR leaves 3 mm beyond the
+# EXIT_R trough. The shelf wall sits SHELF_IN outboard of the bore's inner
+# side, so its root and fillet fall inside the bore.
 COLLAR, SHELF_IN = 19.0, 0.8
-# In the collars, above the rope axis, a tube wraps the channel. It stands
-# TUBE_PROUD proud of the side, so the side plane cuts it rather than touching
-# it tangentially, which OCCT booleans mis-handle.
-TUBE_PROUD = 0.4
 # Concave root fillet where the pocket walls meet the floor. Hanging loads the
 # edge as a cantilever from Z=BACK, with peak tension across print layers at
 # this root. R2 is far below fingertip radius, so usable edge depth is kept.
@@ -90,9 +88,6 @@ ROOT_R = 2.0
 # EDGE_R. Each lip stays level for GRIP_FLAT beyond its grip round.
 GRIP_R, EDGE_R, GRIP_FLAT = 3.0, 0.8, 1.0
 POCKET_CORNER_R = 5.0
-# The front clears the collar tubes by TUBE_STEP, room for EDGE_R at the top
-# and root of the step between them; OCCT fails the fillet under 2 mm.
-TUBE_STEP = 2.0
 # Depth labels centre LABEL_U from the pocket edge, just beyond the grip
 # round, recessed 0.6 mm below the front wherever it slopes.
 LABEL_U = GRIP_R + 2.1
@@ -188,10 +183,9 @@ def build(depths, cord=CORD):
     W = 2 * (ROPE_X + ROPE_R + COVER)
     CHAMFER = W / 2 - END_FACE
     SHELF_X = ROPE_X - ROPE_R + SHELF_IN
-    TUBE_R = ROPE_R + COVER + TUBE_PROUD
-    # At the ends the front must cover the exits by COVER, and clear the collar
-    # tubes by a rounded step: CLEAR above the rope axis.
-    CLEAR = max(ROPE_R + EXIT_RIM + COVER, TUBE_R + TUBE_STEP)
+    # At the ends the front must cover the exits by COVER: CLEAR above the
+    # rope axis.
+    CLEAR = ROPE_R + EXIT_RIM + COVER
     MIN_DEPTH = ROPE_Z_MIN + CLEAR - BACK
     assert len(depths) % 2 == 0, (
         f"{depths}: give depths in pairs, lower,upper per pocket"
@@ -243,25 +237,6 @@ def build(depths, cord=CORD):
     )
     body = body.cut(shelf).cut(shelf.mirror("YZ"))
     print("Open rope seats valid", body.val().isValid(), flush=True)
-    # In the collars, above and outboard of the rope axis, only a tube wall
-    # encloses the rope; the block around it carried no load.
-    tube = cq.Solid.makeCylinder(
-        TUBE_R, H + 2, cq.Vector(ROPE_X, -H / 2 - 1, ROPE_Z), cq.Vector(0, 1, 0)
-    )
-    quarter = (
-        cq.Workplane("XY")
-        .box(W / 2 + 10 - ROPE_X, COLLAR + 1, ZMAX + 2 - ROPE_Z, centered=False)
-        .translate((ROPE_X, COLLAR_Y, ROPE_Z))
-        .cut(tube)
-    )
-    for q in [
-        quarter,
-        quarter.mirror("YZ"),
-        quarter.mirror("XZ"),
-        quarter.mirror("YZ").mirror("XZ"),
-    ]:
-        body = body.cut(q)
-    print("Collar tubes valid", body.val().isValid(), flush=True)
     for y, _, _ in pockets:
         cutter = (
             cq.Workplane("XY")
@@ -402,7 +377,6 @@ def build(depths, cord=CORD):
         "track_depth_mm": TRACK,
         "exit_sweep_oversize_mm": SWEEP_OVERSIZE,
         "corner_chamfer_mm": CHAMFER,
-        "tube_outer_radius_mm": TUBE_R,
         "exit_front_cover_min_mm": COVER,
         "collar_length_mm": COLLAR,
         "shelf_x_mm": SHELF_X,

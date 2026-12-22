@@ -2,11 +2,11 @@
   "status": "PASS",
   "name": "hangboard_20-15",
   "dimensions_mm": [
-    138.80000020000003,
+    138.8000001,
     62.0000002,
     27.0000001
   ],
-  "volume_cm3": 131.6837708159004,
+  "volume_cm3": 133.1461851246609,
   "depths": [
     {
       "y": 0.0,
@@ -27,78 +27,78 @@
     {
       "side": -1,
       "end": -1,
-      "tube_outer_x_mm": 68.91817411631729,
-      "roof_z_mm": 19.926068688320154
+      "side_x_mm": 69.4,
+      "roof_mm": 8.715142942874223
     },
     {
       "side": -1,
       "end": 1,
-      "tube_outer_x_mm": 68.91817411631729,
-      "roof_z_mm": 19.926068688320154
+      "side_x_mm": 69.4,
+      "roof_mm": 3.7151429428742233
     },
     {
       "side": 1,
       "end": -1,
-      "tube_outer_x_mm": 68.91817411631729,
-      "roof_z_mm": 19.926068688320154
+      "side_x_mm": 69.4,
+      "roof_mm": 8.715142942874223
     },
     {
       "side": 1,
       "end": 1,
-      "tube_outer_x_mm": 68.91817411631729,
-      "roof_z_mm": 19.926068688320154
+      "side_x_mm": 69.4,
+      "roof_mm": 3.7151429428742233
     }
   ],
   "open_seats": [
     {
       "side": -1,
       "y": -10.0,
-      "seat_bottom_z_mm": 8.800000000000026
+      "seat_bottom_z_mm": 9.599999999999934
     },
     {
       "side": -1,
       "y": -5.0,
-      "seat_bottom_z_mm": 8.800000000000026
+      "seat_bottom_z_mm": 9.599999999999934
     },
     {
       "side": -1,
       "y": 0.0,
-      "seat_bottom_z_mm": 8.800000000000026
+      "seat_bottom_z_mm": 9.599999999999934
     },
     {
       "side": -1,
       "y": 5.0,
-      "seat_bottom_z_mm": 8.800000000000026
+      "seat_bottom_z_mm": 9.599999999999934
     },
     {
       "side": -1,
       "y": 10.0,
-      "seat_bottom_z_mm": 8.800000000000026
+      "seat_bottom_z_mm": 9.599999999999934
     },
     {
       "side": 1,
       "y": -10.0,
-      "seat_bottom_z_mm": 8.800000000000026
+      "seat_bottom_z_mm": 9.599999999999934
     },
     {
       "side": 1,
       "y": -5.0,
-      "seat_bottom_z_mm": 8.800000000000026
+      "seat_bottom_z_mm": 9.599999999999934
     },
     {
       "side": 1,
       "y": 0.0,
-      "seat_bottom_z_mm": 8.800000000000026
+      "seat_bottom_z_mm": 9.599999999999934
     },
     {
       "side": 1,
       "y": 5.0,
-      "seat_bottom_z_mm": 8.800000000000026
+      "seat_bottom_z_mm": 9.599999999999934
     },
     {
       "side": 1,
       "y": 10.0,
-      "seat_bottom_z_mm": 8.800000000000026
+      "seat_bottom_z_mm": 9.599999999999934
     }
   ],
   "exits": [
@@ -127,32 +127,32 @@
     {
       "end": -1,
       "x": -30,
-      "depth_mm": 1.0000000000000604
+      "depth_mm": 1.0000000000000062
     },
     {
       "end": -1,
       "x": 0,
-      "depth_mm": 1.0000000000000604
+      "depth_mm": 1.0000000000000062
     },
     {
       "end": -1,
       "x": 30,
-      "depth_mm": 1.0000000000000604
+      "depth_mm": 1.0000000000000062
     },
     {
       "end": 1,
       "x": -30,
-      "depth_mm": 1.0000000000000604
+      "depth_mm": 1.0000000000000062
     },
     {
       "end": 1,
       "x": 0,
-      "depth_mm": 1.0000000000000604
+      "depth_mm": 1.0000000000000062
     },
     {
       "end": 1,
       "x": 30,
-      "depth_mm": 1.0000000000000604
+      "depth_mm": 1.0000000000000062
     }
   ],
   "front_profile_samples": 496,
@@ -167,11 +167,11 @@
     }
   ],
   "see_through_rays": 48,
-  "stl_triangles": 172752,
+  "stl_triangles": 133614,
   "open_edges": 0,
   "nonmanifold_edges": 0,
   "connected_components": 1,
   "degenerate_triangles": 0,
-  "relative_mesh_volume_error": 3.914958707356364e-05,
+  "relative_mesh_volume_error": 3.806737867959672e-05,
   "load_rating": "UNTESTED; geometry checks only"
 }

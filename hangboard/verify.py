@@ -191,37 +191,34 @@ def verify(p):
                 < 1e-6
             )
     print("Rounded exits, rope track and corner cuts passed", flush=True)
-    # Collars: closed tunnels COLLAR long at each end. Below the rope axis they
-    # reach the side; above it the rope is enclosed by a tube of radius TO.
+    # Collars: closed tunnels COLLAR long at each end, as wide as the board and
+    # roofed by the front.
     CY = H / 2 - c["collar_length_mm"]
     SH = c["shelf_x_mm"]
-    TO = c["tube_outer_radius_mm"]
-    # Height above the axis where the side plane cuts the tube; tube probes sit
-    # midway between it and the top of the bore.
-    dz = (math.sqrt(TO * TO - (W / 2 - RX) ** 2) + RR) / 2
     collar_measurements = []
     for sx in [-1, 1]:
         for sy in [-1, 1]:
             # Probe midway between where the exit round leaves the bore and the
             # collar's inner end, where the collar is plain bore.
             y = sy * (H / 2 - (ER + TK + c["collar_length_mm"]) / 2)
+            for dz in (-2, 0, 2):
+                hits = ray(sx * 90, y, RZ + dz, (-sx, 0, 0), 45)
+                side_x, bore_x = abs(hits[0][1][0]), abs(hits[1][1][0])
+                assert (
+                    abs(side_x - W / 2) < 1e-5
+                    and abs(bore_x - (RX + math.sqrt(RR * RR - dz * dz))) < 1e-5
+                ), (sx, sy, dz, side_x, bore_x)
+            # Roofed by the front 1 mm inside the collar, open 1 mm beyond it.
+            hits = ray(sx * (RX + 1), sy * (CY + 1))
+            roof, bore = hits[0][1][2], hits[1][1][2]
             assert (
-                abs(abs(ray(sx * 90, y, RZ - 2, (-sx, 0, 0), 45)[0][1][0]) - W / 2)
-                < 1e-5
-            ), (sx, sy)
-            hits = ray(sx * 90, y, RZ + dz, (-sx, 0, 0), 45)
-            tube_x, bore_x = abs(hits[0][1][0]), abs(hits[1][1][0])
-            assert (
-                abs(tube_x - (RX + math.sqrt(TO * TO - dz * dz))) < 1e-5
-                and abs(bore_x - (RX + math.sqrt(RR * RR - dz * dz))) < 1e-5
-            ), (sx, sy, tube_x, bore_x)
-            # Roofed by the tube 1 mm inside the collar, open 1 mm beyond it.
-            roof = ray(sx * (RX + 1), sy * (CY + 1))[0][1][2]
-            assert abs(roof - (RZ + math.sqrt(TO * TO - 1))) < 1e-5, (sx, sy, roof)
+                abs(roof - front_height(spans, sy * (CY + 1))) < 1e-5
+                and abs(bore - (RZ + math.sqrt(RR * RR - 1))) < 1e-5
+            ), (sx, sy, roof, bore)
             seat = ray(sx * RX, sy * (CY - 1))[0][1][2]
             assert abs(seat - (RZ - RR)) < 1e-5, (sx, sy, seat)
             collar_measurements.append(
-                {"side": sx, "end": sy, "tube_outer_x_mm": tube_x, "roof_z_mm": roof}
+                {"side": sx, "end": sy, "side_x_mm": side_x, "roof_mm": roof - bore}
             )
     print("Collars passed", flush=True)
     # Between the collars: below the rope axis the board reaches the side; above
