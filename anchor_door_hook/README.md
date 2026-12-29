@@ -18,15 +18,15 @@ It needs CadQuery. The script also opens in CQ-editor, with both parts in place.
 | --------- | ------- | --------------------------------------------------------- |
 | `--door`  | 14      | Door thickness where the strap goes over it               |
 | `--strap` | 2.5     | Strap thickness over and behind the door                  |
-| `--thin`  | 12      | How far down the front the strap stays that thin          |
-| `--leg`   | 5       | Strap thickness in front, below that                      |
+| `--leg`   | 6       | Strap thickness in front of the door                      |
+| `--width` | 22      | Strap width; the anchor's shank follows it                |
 | `--lip`   | 18      | How far the strap reaches down behind the door            |
-| `--gap`   | 14      | Room between the door and the arms, for loops and collars |
-| `--plate` | 6       | Anchor thickness                                          |
+| `--gap`   | 15      | Room between the door and the arms, for loops and collars |
+| `--plate` | 8       | Anchor thickness                                          |
 | `--fit`   | 0.3     | Clearance around the fingers, each side                   |
 
 ## Printing
 
-Print both as exported, without supports. The strap lies on its side, so the layers follow its bends and the load never pulls them apart. The anchor lies face down; the only overhangs are the two socket roofs, 18.6 mm bridges.
+Print both as exported, without supports, in PETG with 5 walls and 100% infill. The strap lies on its side, so the layers follow its bends. The anchor lies face down; its only overhangs are the two socket roofs, 22.6 mm bridges.
 
-By beam formulas, two 3 kg jackets bend the strap to under 10 MPa, and PLA takes around 50. No load test has been done.
+PETG matters because the load stays on: PLA creeps. Simulated with a 3 kg jacket on each arm for 10 years at room temperature, the strap keeps a safety factor of about 2.3 in PETG. One jacket on one arm gives a rough 2.7 in the anchor. A slightly narrower version (18 mm strap) reached only about 1.4 in PLA. No load test has been done on a real print.

@@ -30,15 +30,15 @@ class Hook:
     door_play: float = p(0.5, "extra room for the door")
     strap: float = p(2.5, "strap thickness over and behind the door")
     lip: float = p(18.0, "how far the strap reaches down behind the door")
-    width: float = p(18.0, "strap width along the door")
-    thin: float = p(12.0, "how far down the front the strap stays thin")
-    leg: float = p(5.0, "strap thickness in front, below that")
+    width: float = p(22.0, "strap width along the door")
+    leg: float = p(6.0, "strap thickness in front of the door")
+    relief: float = p(1.6, "radius cut into the strap's inner corner, against cracking")
     drop: float = p(14.0, "door top down to the top of the anchor's ring")
-    plate: float = p(6.0, "anchor thickness")
-    gap: float = p(14.0, "room between the door and the anchor's arms")
+    plate: float = p(8.0, "anchor thickness")
+    gap: float = p(15.0, "room between the door and the anchor's arms")
     finger: float = p(3.5, "thickness of the fingers that carry the anchor")
     engage: float = p(10.0, "height of the fingers")
-    wall: float = p(3.0, "wall around the anchor's sockets")
+    wall: float = p(4.0, "wall around the anchor's sockets")
     soft: float = p(1.5, "how far the anchor's edges are rounded off")
     fit: float = p(0.3, "clearance around the fingers, each side")
 
@@ -49,6 +49,7 @@ SEATS = (5.0, 84.0)  # where the anchor rests on the fingers
 RING, RING_HOLE = 14.0, 7.5  # radii
 STOCK_Z, STOCK_HALF, STOCK_R = 91.0, 33.0, 5.5
 ARM_OUT, ARM_IN, CROWN = 60.0, 52.0, 14.0  # arc radii, thickness at the middle
+ROOT = 1.2  # rounds at the roots of the fingers, against cracking
 ARM_ANGLE = 68.0  # how far the arms sweep up from the bottom
 
 
@@ -101,13 +102,15 @@ def round_corners(body, r):
 def anchor(h: Hook):
     """The anchor, its back face at Y=0 and its crown at Z=0."""
     t = h.plate
-    shank = slab(
-        [(-14.5, 6), (14.5, 6), (8.5, HEIGHT - RING), (-8.5, HEIGHT - RING)], t
-    )
+    top, foot = h.width / 2 - 0.5, h.width / 2 + 5.5  # hides the strap behind it
+    neck = HEIGHT - RING
+    shank = slab([(-foot, 6), (foot, 6), (top, neck), (-top, neck)], t)
     body = arms(t).union(shank)
     # rounds where the arms meet the shank: loops settle there
     body = body.edges("|Y")
-    body = body.edges(cq.selectors.BoxSelector((-19, -99, 10), (19, 99, 20))).fillet(5)
+    body = body.edges(
+        cq.selectors.BoxSelector((-foot - 5, -99, 10), (foot + 5, 99, 20))
+    ).fillet(5)
     for side in (-1, 1):
         body = body.union(fluke(t, side))
         body = body.union(disc(side * STOCK_HALF, STOCK_Z, STOCK_R + 2, t))
@@ -139,7 +142,11 @@ def anchor(h: Hook):
         slot = slot.extrude(h.engage + 2).intersect(
             cq.Workplane("XY").box(99, depth - h.wall, 999, (True, False, True))
         )
-        body = body.union(block).cut(slot)
+        block = block.cut(slot)
+        for y in (depth, depth - h.wall):  # clears the rounds beside the fingers
+            edge = cq.selectors.NearestToPointSelector((0, y, z))
+            block = block.edges("|X").edges(edge).chamfer(ROOT + 0.2)
+        body = body.union(block)
     return body
 
 
@@ -149,7 +156,7 @@ def strap(h: Hook):
     crown = -(h.drop + HEIGHT)
     s, f = h.strap, h.leg
     out = f + h.fit + h.wall + h.fit  # inner face of a finger
-    front = [(s, s), (s, -h.thin), (f, -h.thin - 3 * (f - s))]
+    front = [(f, s)]
     for z in sorted(SEATS, reverse=True):
         z += crown
         front += [
@@ -168,7 +175,7 @@ def strap(h: Hook):
     def edge(d, z):
         return cq.selectors.NearestToPointSelector((0, -d, z))
 
-    body = body.edges("|X").edges(edge(s, s)).fillet(1.5)
+    body = body.edges("|X").edges(edge(f, s)).fillet(2.0)
     body = body.edges("|X").edges(edge(back - s, s)).fillet(1.5)
     for z in SEATS:
         z += crown
@@ -176,8 +183,16 @@ def strap(h: Hook):
             ((out + h.finger, z - h.finger), 2.0),
             ((out, z + h.engage), 1.0),
             ((out + h.finger, z + h.engage), 1.0),
+            ((f, z), ROOT),
+            ((out, z), ROOT),
+            # the lower finger is flush with the strap's end
+            *([((f, z - h.finger), 3.0)] if z - h.finger > end + 1 else []),
         ):
             body = body.edges("|X").edges(edge(*point)).fillet(r)
+    # The inner corner carries the most stress, so it is round, not sharp: the
+    # cut meets the strap's underside smoothly and clears the door's edge.
+    relief = cq.Workplane("YZ").center(0, -h.relief).circle(h.relief)
+    body = body.cut(relief.extrude(h.width, both=True))
     return body
 
 
