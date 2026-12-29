@@ -1,23 +1,34 @@
-"""Over-the-door hook shaped like an anchor, mm. Parametric CadQuery model.
+#!/usr/bin/env -S uv run
+# /// script
+# requires-python = ">=3.11,<3.14"
+# dependencies = ["cadquery", "manifold3d", "numpy", "scikit-image", "scipy", "trimesh"]
+# ///
+"""Over-the-door hook sculpted like a cast-iron anchor, mm.
 
-Usage: python anchor_door_hook.py [--door 14] [--strap 2.5] ...
-       python anchor_door_hook.py --help   lists every parameter.
+Usage: uv run anchor_door_hook.py [--door 14] [--strap 2.5] ...
+       uv run anchor_door_hook.py --help   lists every parameter.
 
-Two parts, no glue or screws. The strap goes over the door, and only its thin
-part passes between the door and the frame. The anchor drops onto two upturned
-fingers on the strap; its arms are the two prongs. Each part prints flat
-without supports: the strap on its side, so its layers follow the bend, and the
-anchor face down.
-Axes in the model: X along the door, Y into the door, Z up. The door's front
-face is at Y=0 and its top edge at Z=0, so the anchor is at negative Y.
+Two parts, no glue or screws. The strap goes over the door; the anchor drops
+onto two upturned fingers on it, which hides the strap in the back of the shank.
+The anchor's arms are the two hooks. Both parts print without supports: the
+strap on its side, the anchor on its back, with the arms rising at 45 degrees.
+The anchor is organic, so it is a distance field turned into a mesh; the strap
+is a CadQuery solid.
+Axes in the model: X along the door, Y out of the door, Z up. The door's front
+face is at Y=0 and its top edge at Z=0.
 """
 
 import argparse
 from dataclasses import dataclass, field, fields
-from math import cos, hypot, radians, sin
+from math import radians
 from pathlib import Path
 
 import cadquery as cq
+import numpy as np
+import trimesh
+from manifold3d import Manifold, Mesh
+from scipy.ndimage import gaussian_filter
+from skimage.measure import marching_cubes
 
 
 def p(default, doc):
@@ -29,187 +40,212 @@ class Hook:
     door: float = p(14.0, "door thickness where the strap goes over it")
     door_play: float = p(0.5, "extra room for the door")
     strap: float = p(2.5, "strap thickness over and behind the door")
-    lip: float = p(18.0, "how far the strap reaches down behind the door")
-    width: float = p(22.0, "strap width along the door")
-    leg: float = p(6.0, "strap thickness in front of the door")
-    relief: float = p(1.6, "radius cut into the strap's inner corner, against cracking")
-    drop: float = p(14.0, "door top down to the top of the anchor's ring")
-    plate: float = p(8.0, "anchor thickness")
-    gap: float = p(15.0, "room between the door and the anchor's arms")
-    finger: float = p(3.5, "thickness of the fingers that carry the anchor")
-    engage: float = p(10.0, "height of the fingers")
-    wall: float = p(4.0, "wall around the anchor's sockets")
-    soft: float = p(1.5, "how far the anchor's edges are rounded off")
-    fit: float = p(0.3, "clearance around the fingers, each side")
+    lip: float = p(15.0, "how far the strap reaches down behind the door")
+    width: float = p(20.0, "strap width along the door; the shank follows it")
+    fit: float = p(0.3, "clearance around the strap, each side")
+    grid: float = p(0.4, "grid size of the anchor's mesh; 0.8 is a quick draft")
 
 
-# Anchor outline: X across, Z up from the bottom of the crown.
-HEIGHT = 136.0  # to the top of the ring
-SEATS = (5.0, 84.0)  # where the anchor rests on the fingers
-RING, RING_HOLE = 14.0, 7.5  # radii
-STOCK_Z, STOCK_HALF, STOCK_R = 91.0, 33.0, 5.5
-ARM_OUT, ARM_IN, CROWN = 60.0, 52.0, 14.0  # arc radii, thickness at the middle
-ROOT = 1.2  # rounds at the roots of the fingers, against cracking
-ARM_ANGLE = 68.0  # how far the arms sweep up from the bottom
+LEG = 5.0  # strap thickness in front of the door
+TONGUE = 4.0  # thickness of the anchor's tongues behind the fingers
+FINGER = 3.0
+ENGAGE = 13.0  # height of the fingers
+SEATS = (-30.0, -90.0)  # where the anchor's tongues rest on the strap
+RELIEF = 1.6  # radius in the strap's inner corner, against cracking
+ROOT = 1.0  # rounds at the roots of the fingers, against cracking
+
+CROWN = -115.0  # middle of the crown
+SHANK_DEPTH = 18.0
+ARM_R, ARM_FROM, ARM_TO = 47.0, 8.0, 74.0  # the arms' arc, seen from the front
+RING_Z, RING_R, RING_T = 18.0, 13.7, 4.35  # centre, radius, half thickness
+STOCK_Z, STOCK_HALF = -19.0, 37.0
 
 
-def slab(points, thick):
-    """Outline in XZ, extruded from Y=0 towards the viewer (-Y)."""
-    return cq.Workplane("XZ").polyline(points).close().extrude(thick)
+def smooth_min(a, b, k):
+    """Union of two distance fields, blended over about k."""
+    h = np.clip(0.5 + 0.5 * (b - a) / k, 0, 1)
+    return b + (a - b) * h - k * h * (1 - h)
 
 
-def disc(x, z, r, thick):
-    return cq.Workplane("XZ").center(x, z).circle(r).extrude(thick)
+def round_cone(at, a, b, ra, rb):
+    a, b = np.array(a, float), np.array(b, float)
+    d = b - a
+    t = np.clip(sum((q - o) * e for q, o, e in zip(at, a, d)) / d.dot(d), 0, 1)
+    gap = sum((q - o - t * e) ** 2 for q, o, e in zip(at, a, d))
+    return np.sqrt(gap) - (ra + (rb - ra) * t)
 
 
-def arms(t):
-    crescent = disc(0, ARM_OUT, ARM_OUT, t).cut(disc(0, CROWN + ARM_IN, ARM_IN, t))
-    a, far = radians(ARM_ANGLE), 3 * ARM_OUT
-    side = (far * sin(a), ARM_OUT - far * cos(a))
-    wedge = slab(
-        [(0, ARM_OUT), side, (side[0], -far), (-side[0], -far), (-side[0], side[1])], t
-    )
-    return crescent.intersect(wedge)
-
-
-def fluke(t, side):
-    """Arrowhead on the end of an arm, pointing along it."""
-    a = radians(ARM_ANGLE)
-    r = ARM_OUT - 3.0
-    x, z = r * sin(a), ARM_OUT - r * cos(a)
-    along, out = (cos(a), sin(a)), (sin(a), -cos(a))
-    shape = [(-8, -12), (18, 0), (-8, 10), (-5, 0)]
-    points = [
-        (side * (x + u * along[0] + v * out[0]), z + u * along[1] + v * out[1])
-        for u, v in shape
+def arm_and_fluke(at):
+    x, y, z = at
+    s = np.linspace(0, 1, 34)
+    angle = np.radians(ARM_FROM + (ARM_TO - ARM_FROM) * s)
+    run = ARM_R * (angle - angle[0])
+    r = 9.5 - 3.3 * s
+    # The root rests on the door, then the arm eases into a 45 degree climb.
+    climb = np.maximum(0, run - 13)
+    climb = np.where(climb < 8, climb**2 / 16, climb - 4)
+    path = np.c_[
+        ARM_R * np.sin(angle), climb + r, CROWN + 4 + ARM_R * (1 - np.cos(angle))
     ]
-    return slab(points, t).edges("|Y").fillet(2.5)
+    arm = np.full_like(x, 99)
+    for i in range(len(s) - 1):
+        arm = np.minimum(arm, round_cone(at, path[i], path[i + 1], r[i], r[i + 1]))
+    root = np.full_like(x, 99)  # solid down to the door
+    for (px, py, pz), pr in zip(path[:14], r):
+        post = np.sqrt((x - px) ** 2 + (z - pz) ** 2) - 0.78 * pr
+        root = np.minimum(root, np.maximum(post, y - py))
+    arm = smooth_min(arm, root, 2.5)
+
+    # Fluke: a flat spearhead along the arm, with a ridge and a blunt tip.
+    along = path[-1] - path[-2]
+    along /= np.linalg.norm(along)
+    side = np.cross(along, [0, 1, 0])
+    side /= np.linalg.norm(side)
+    t, u, v = (
+        sum((q - o) * e for q, o, e in zip(at, path[-1], axis))
+        for axis in (along, side, np.cross(side, along))
+    )
+    wide = np.interp(t, [-7, -1, 4, 12, 20, 27], [4.5, 9, 11, 9.2, 6.2, 3.4])
+    thick = np.interp(t, [-7, 0, 8, 20, 27], [4.6, 6.2, 6, 4.8, 3.4])
+    a, b, least = np.abs(u) / wide, np.abs(v) / thick, np.minimum(wide, thick)
+    fluke = (0.36 * (np.hypot(a, b) - 1) + 0.385 * (a + b - 1)) * least
+    fluke = np.maximum(fluke, np.maximum(-7 - t, t - 27))
+    tip = np.sqrt((t - 25) ** 2 + u * u + v * v) - 3
+    return arm, smooth_min(fluke, tip, 1.5)
 
 
-def round_corners(body, r):
-    """Fillet the outline's sharp corners; smooth joints are left alone, as
-    edge rounds only run cleanly along an outline without sharp corners."""
-    sharp = []
-    for e in body.edges("|Y").vals():
-        at = e.Center()
-        faces = [f for f in body.faces().vals() if any(e.isSame(x) for x in f.Edges())]
-        n = [f.normalAt(at) for f in faces]  # one only on the ring hole's seam
-        if len(n) == 2 and abs(n[0].dot(n[1])) < 0.99:
-            sharp.append(e)
-    return body.newObject(sharp).fillet(r).clean()
+def barrel(at, r, start, end):
+    """Round bar along the door, with a foot under it so it prints on the bed."""
+    x, y, z = at
+    dz = np.abs(z - STOCK_Z)
+    bar = np.hypot(y - 7, dz) - r
+    foot = np.maximum(dz - 0.68 * r, y - 7)
+    return np.maximum(np.minimum(bar, foot), np.maximum(start - x, x - end))
+
+
+def sculpture(h: Hook, at):
+    """The anchor's outside, for x >= 0."""
+    x, y, z = at
+    half = h.width / 2 + 2.3 + 1.6 * np.clip((-z - 10) / 100, 0, 1)
+    bevel = (x + y - half - 12.5) / 1.414
+    ends = np.maximum(z - 4.5, CROWN + 8 - z)
+    shank = np.maximum.reduce([x - half, y - SHANK_DEPTH, bevel, ends])
+    arm, fluke = arm_and_fluke(at)
+
+    tip = np.minimum(
+        round_cone(at, (0, 8.5, CROWN + 8), (0, 6.5, CROWN - 8), 14.5, 8),
+        round_cone(at, (0, 6.5, CROWN - 8), (0, 3.2, CROWN - 20), 8, 2.6),
+    )
+    levels = [CROWN - 20, CROWN - 8, CROWN + 8]
+    foot = np.maximum(
+        x - np.interp(z, levels, [2, 6.6, 12]), y - np.interp(z, levels[:2], [3, 6.5])
+    )
+    foot = np.maximum(foot, np.maximum(levels[0] - z, z - levels[2]))
+    body = smooth_min(shank, arm, 7)
+    body = smooth_min(body, np.minimum(tip, foot), 9)
+    body = smooth_min(body, fluke, 1.5)
+
+    stock = barrel(at, 7.6 - 1.3 * np.clip(x / 36, 0, 1), 0, STOCK_HALF)
+    stock = np.minimum(stock, barrel(at, 8.6, 25, 30.5))
+    body = smooth_min(body, stock, 2)
+
+    rim = np.hypot(x, z - RING_Z) - RING_R
+    ring = np.hypot(rim, np.maximum(y - 8, 0)) - RING_T
+    head = np.sqrt(x**2 + (z - 0.5) ** 2 + (1.1 * np.maximum(y - 9, 0)) ** 2) - 10.5
+    return smooth_min(body, smooth_min(ring, head, 2.5), 2)
+
+
+def box(at, half, y0, y1, z0, z1):
+    x, y, z = at
+    return np.maximum.reduce([x - half, y0 - y, y - y1, z0 - z, z - z1])
 
 
 def anchor(h: Hook):
-    """The anchor, its back face at Y=0 and its crown at Z=0."""
-    t = h.plate
-    top, foot = h.width / 2 - 0.5, h.width / 2 + 5.5  # hides the strap behind it
-    neck = HEIGHT - RING
-    shank = slab([(-foot, 6), (foot, 6), (top, neck), (-top, neck)], t)
-    body = arms(t).union(shank)
-    # rounds where the arms meet the shank: loops settle there
-    body = body.edges("|Y")
-    body = body.edges(
-        cq.selectors.BoxSelector((-foot - 5, -99, 10), (foot + 5, 99, 20))
-    ).fillet(5)
-    for side in (-1, 1):
-        body = body.union(fluke(t, side))
-        body = body.union(disc(side * STOCK_HALF, STOCK_Z, STOCK_R + 2, t))
-    stock = cq.Workplane("XZ").center(0, STOCK_Z)
-    body = body.union(stock.rect(2 * STOCK_HALF, 2 * STOCK_R).extrude(t))
-    # a hub wide enough that nothing of the socket behind it overhangs
-    hub = hypot(h.width / 2 + h.fit + h.wall, (h.engage + 1 + h.wall) / 2) + 1.5
-    body = body.union(disc(0, STOCK_Z, hub, t))
-    body = body.union(disc(0, HEIGHT - RING, RING, t))
-    body = body.cut(disc(0, HEIGHT - RING, RING_HOLE, t))
-    body = round_corners(body.clean(), 3.0)
-    # soft edges for fabric: chamfered on the bed side, rounded on the other
-    body = body.faces("<Y").chamfer(h.soft).faces(">Y").edges().fillet(h.soft)
+    """The anchor where it hangs on the door, as a mesh."""
+    g = h.grid
+    axes = (
+        np.arange(g / 2, 62, g),
+        np.arange(-2.3 * g, 70, g),
+        np.arange(CROWN - 26, RING_Z + 22, g),
+    )
+    at = np.meshgrid(*(a.astype(np.float32) for a in axes), indexing="ij")
+    body = sculpture(h, at)
+    # Softens the edges like a casting; mirrored, so the middle stays smooth.
+    body = np.concatenate([body[::-1], body])
+    body = gaussian_filter(body, 0.5 / g)[len(axes[0]) :]
 
-    depth = h.gap - h.leg - h.fit  # from the anchor's back to the strap
     half = h.width / 2 + h.fit
+    channel = LEG + h.fit
+    pocket = channel + TONGUE
+    deep = pocket + FINGER + 2 * h.fit
+    cuts = [box(at, half, -9, channel, SEATS[1] - FINGER - ENGAGE - 2, h.strap + h.fit)]
     for z in SEATS:
-        block = (
-            cq.Workplane("XY", origin=(0, 0, z))
-            .rect(2 * (half + h.wall), 2 * depth)
-            .extrude(h.engage + 1 + h.wall)
-            .intersect(cq.Workplane("XY").box(99, depth, 999, (True, False, True)))
-            .edges("|Y")
-            .fillet(1.5)
-        )
-        slot = cq.Workplane("XY", origin=(0, depth - h.wall, z - 1)).rect(
-            2 * half, 2 * (h.finger + 2 * h.fit)
-        )
-        slot = slot.extrude(h.engage + 2).intersect(
-            cq.Workplane("XY").box(99, depth - h.wall, 999, (True, False, True))
-        )
-        block = block.cut(slot)
-        for y in (depth, depth - h.wall):  # clears the rounds beside the fingers
-            edge = cq.selectors.NearestToPointSelector((0, y, z))
-            block = block.edges("|X").edges(edge).chamfer(ROOT + 0.2)
-        body = body.union(block)
-    return body
+        # A window the finger enters by, and above it a pocket behind a tongue.
+        cuts.append(box(at, half, -9, deep, z - FINGER - ENGAGE - 4, z))
+        cuts.append(box(at, half, pocket, deep, z - 1, z + ENGAGE + 0.7))
+        # The tongue's lower edges clear the rounds beside the finger.
+        edge = np.minimum(at[1] - channel, pocket - at[1]) + at[2] - z - ROOT - 0.3
+        around = box(at, half, channel - 1, pocket + 1, z - 1, z + TONGUE)
+        cuts.append(np.maximum(edge / 1.414, around))
+    for cut in cuts:
+        body = np.maximum(body, -cut)
+    body = np.maximum(body, -at[1])  # flat against the door
+
+    body = np.concatenate([body[::-1], body])
+    # No surface exactly through a grid point: that would make empty triangles.
+    body = np.where(np.abs(body) < 0.02 * g, 0.02 * g, body)
+    v, f, _, _ = marching_cubes(body, 0, spacing=(g, g, g))
+    v += [-axes[0][-1], axes[1][0], axes[2][0]]
+    # Merge the flat areas' triangles; unlike decimation this stays watertight.
+    solid = Manifold(Mesh(v.astype(np.float32), f.astype(np.uint32)))
+    if solid.volume() <= 0:
+        raise ValueError(f"the anchor's mesh is not a solid: {solid.status()}")
+    mesh = solid.simplify(0.01).to_mesh()
+    return trimesh.Trimesh(mesh.vert_properties[:, :3], mesh.tri_verts)
 
 
 def strap(h: Hook):
-    """Profile (distance in front of the door, Z), extruded along the door."""
+    """The strap where it hangs on the door, as a solid."""
     back = -(h.door + h.door_play)
-    crown = -(h.drop + HEIGHT)
-    s, f = h.strap, h.leg
-    out = f + h.fit + h.wall + h.fit  # inner face of a finger
-    front = [(f, s)]
-    for z in sorted(SEATS, reverse=True):
-        z += crown
-        front += [
-            (f, z),
-            (out, z),
-            (out, z + h.engage),
-            (out + h.finger, z + h.engage),
-            (out + h.finger, z - h.finger),
-            (f, z - h.finger),
-        ]
-    end = crown + SEATS[0] - h.finger
-    outline = [(back - s, -h.lip), (back - s, s), *front, (0, end), (0, 0)]
-    outline += [(back, 0), (back, -h.lip)]
-    body = slab_yz(outline, h.width)
-
-    def edge(d, z):
-        return cq.selectors.NearestToPointSelector((0, -d, z))
-
-    body = body.edges("|X").edges(edge(f, s)).fillet(2.0)
-    body = body.edges("|X").edges(edge(back - s, s)).fillet(1.5)
+    s = h.strap
+    out = LEG + 2 * h.fit + TONGUE  # inner face of a finger
+    outline = [(back - s, -h.lip), (back - s, s), (LEG, s)]
     for z in SEATS:
-        z += crown
-        for point, r in (
-            ((out + h.finger, z - h.finger), 2.0),
-            ((out, z + h.engage), 1.0),
-            ((out + h.finger, z + h.engage), 1.0),
-            ((f, z), ROOT),
+        outline += [
+            (LEG, z),
+            (out, z),
+            (out, z + ENGAGE),
+            (out + FINGER, z + ENGAGE),
+            (out + FINGER, z - FINGER),
+            (LEG, z - FINGER),
+        ]
+    outline[-1] = (0, SEATS[-1] - FINGER)  # the leg ends flush with the last finger
+    outline += [(0, 0), (back, 0), (back, -h.lip)]
+    body = cq.Workplane("YZ").polyline(outline).close().extrude(h.width / 2, both=True)
+    rounds = [((LEG, s), 2), ((back - s, s), 1.5), ((LEG, SEATS[0] - FINGER), 2.5)]
+    for z in SEATS:
+        rounds += [
+            ((out + FINGER, z - FINGER), 2),
+            ((out, z + ENGAGE), 0.8),
+            ((out + FINGER, z + ENGAGE), 0.8),
+            ((LEG, z), ROOT),
             ((out, z), ROOT),
-            # the lower finger is flush with the strap's end
-            *([((f, z - h.finger), 3.0)] if z - h.finger > end + 1 else []),
-        ):
-            body = body.edges("|X").edges(edge(*point)).fillet(r)
+        ]
+    for (y, z), r in rounds:
+        edge = cq.selectors.NearestToPointSelector((0, y, z))
+        body = body.edges("|X").edges(edge).fillet(r)
     # The inner corner carries the most stress, so it is round, not sharp: the
     # cut meets the strap's underside smoothly and clears the door's edge.
-    relief = cq.Workplane("YZ").center(0, -h.relief).circle(h.relief)
-    body = body.cut(relief.extrude(h.width, both=True))
-    return body
-
-
-def slab_yz(points, width):
-    points = [(-d, z) for d, z in points]
-    return cq.Workplane("YZ").polyline(points).close().extrude(width / 2, both=True)
-
-
-def assembled(h: Hook):
-    """Both parts where they sit on the door."""
-    return strap(h), anchor(h).translate((0, -h.gap, -(h.drop + HEIGHT)))
+    relief = cq.Workplane("YZ").center(0, -RELIEF).circle(RELIEF)
+    return body.cut(relief.extrude(h.width, both=True))
 
 
 def as_printed(h: Hook):
-    """Strap on its side, anchor face down, both on Z=0."""
+    """Strap on its side, anchor on its back, both on Z=0."""
     s = strap(h).rotate((0, 0, 0), (0, 1, 0), 90).translate((0, 0, h.width / 2))
-    a = anchor(h).rotate((0, 0, 0), (1, 0, 0), 90).translate((0, 0, h.plate))
+    a = anchor(h)
+    a.apply_transform(trimesh.transformations.rotation_matrix(radians(90), [1, 0, 0]))
+    a.apply_translation([0, 0, -a.bounds[0][2]])
     return s, a
 
 
@@ -223,24 +259,23 @@ def main():
             help=f"{f.metadata['help']} (default {f.default:g})",
         )
     h = Hook(**vars(parser.parse_args()))
-    need = h.leg + h.wall + h.finger + 3 * h.fit
-    if h.gap < need:
-        parser.error(f"--gap must be at least {need:g}, or the fingers hit the anchor")
     out = Path(__file__).parent
-    for name, part in zip(("strap", "anchor"), as_printed(h)):
-        path = str(out / f"anchor_door_hook_{name}")
-        cq.exporters.export(part, path + ".step")
-        cq.exporters.export(part, path + ".stl", tolerance=0.02, angularTolerance=0.1)
-        b, solid = part.val().BoundingBox(), part.val()
-        print(
-            f"{name}: {b.xlen:.1f} x {b.ylen:.1f} x {b.zlen:.1f} mm as printed,"
-            f" {solid.Volume() / 1000:.1f} cm3, valid={solid.isValid()},"
-            f" solids={part.solids().size()}, bed z={b.zmin:.2f}"
-        )
+    s, a = as_printed(h)
+    path = str(out / "anchor_door_hook_strap")
+    cq.exporters.export(s, path + ".step")
+    cq.exporters.export(s, path + ".stl", tolerance=0.02, angularTolerance=0.1)
+    a.export(out / "anchor_door_hook_anchor.stl")
+    b = s.val().BoundingBox()
+    print(
+        f"strap: {b.xlen:.1f} x {b.ylen:.1f} x {b.zlen:.1f} mm as printed,"
+        f" {s.val().Volume() / 1000:.1f} cm3, valid={s.val().isValid()}"
+    )
+    print(
+        "anchor: {:.1f} x {:.1f} x {:.1f} mm as printed,".format(*a.extents),
+        f"{a.volume / 1000:.1f} cm3, watertight={a.is_watertight},"
+        f" pieces={a.body_count}, faces={len(a.faces)}",
+    )
 
 
 if __name__ == "__main__":
     main()
-elif "show_object" in globals():  # CQ-editor
-    for solid in assembled(Hook()):
-        show_object(solid)  # noqa: F821
