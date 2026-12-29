@@ -223,6 +223,9 @@ def main():
             help=f"{f.metadata['help']} (default {f.default:g})",
         )
     h = Hook(**vars(parser.parse_args()))
+    need = h.leg + h.wall + h.finger + 3 * h.fit
+    if h.gap < need:
+        parser.error(f"--gap must be at least {need:g}, or the fingers hit the anchor")
     out = Path(__file__).parent
     for name, part in zip(("strap", "anchor"), as_printed(h)):
         path = str(out / f"anchor_door_hook_{name}")
